@@ -1,0 +1,868 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>多智能体审批工作流</title>
+    <script src="https://unpkg.com/vue@3/dist/vue.global.js"></script>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <script>
+        tailwind.config = {
+            theme: {
+                extend: {
+                    colors: {
+                        darkBg: '#1e1e24',
+                        panelBg: '#25252d',
+                        nodeBg: '#18181c',
+                        primary: '#10b981',
+                        accent: '#3b82f6',
+                        warning: '#ef4444'
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        body {
+            margin: 0;
+            overflow: hidden;
+            background-color: #1e1e24;
+            color: #e5e7eb;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+        }
+
+        .canvas-bg {
+            background-image: radial-gradient(#3f3f46 1px, transparent 1px);
+            background-size: 20px 20px;
+        }
+
+        ::-webkit-scrollbar { width: 6px; height: 6px; }
+        ::-webkit-scrollbar-track { background: transparent; }
+        ::-webkit-scrollbar-thumb { background: #4b5563; border-radius: 3px; }
+        ::-webkit-scrollbar-thumb:hover { background: #6b7280; }
+
+        .svg-layer {
+            position: absolute;
+            top: 0; left: 0; width: 100%; height: 100%;
+            pointer-events: none;
+            z-index: 0;
+        }
+
+        .path-line {
+            fill: none;
+            stroke-width: 2;
+            transition: stroke 0.3s;
+        }
+
+        @keyframes strokeDash {
+            to { stroke-dashoffset: -20; }
+        }
+
+        .path-active {
+            stroke: #10b981;
+            stroke-dasharray: 5, 5;
+            animation: strokeDash 1s linear infinite;
+        }
+
+        .node-card {
+            box-shadow: 0 4px 6px -1px rgba(0,0,0,0.3), 0 2px 4px -2px rgba(0,0,0,0.3);
+            transition: all 0.3s ease;
+        }
+        .node-card:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 10px 15px -3px rgba(0,0,0,0.4);
+        }
+
+        .pulse-border {
+            animation: pulse-border 1.5s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+        }
+        @keyframes pulse-border {
+            0%, 100% { border-color: rgba(239,68,68,1); box-shadow: 0 0 0 0 rgba(239,68,68,0.4); }
+            50% { border-color: rgba(239,68,68,0.5); box-shadow: 0 0 0 6px rgba(239,68,68,0); }
+        }
+    </style>
+</head>
+<body class="h-screen flex text-sm">
+    <div id="app" class="flex w-full h-full">
+
+        <!-- 左侧：工作流画布 -->
+        <div class="flex-1 relative canvas-bg overflow-hidden"
+             ref="canvasRef"
+             @mousedown.self="startCanvasPan($event)">
+
+            <!-- 顶部工具栏 -->
+            <div class="absolute top-4 left-4 z-50 flex space-x-2">
+                <select v-model="currentParam" @change="resetWorkflow"
+                        class="bg-gray-800 border border-gray-700 text-white rounded px-3 py-1.5 focus:outline-none focus:border-accent">
+                    <option value="simple">简单场景</option>
+                    <option value="normal">一般场景 (带阻塞)</option>
+                    <option value="complex">复杂场景</option>
+                </select>
+                <button @click="handleRun"
+                        class="bg-primary hover:bg-emerald-600 text-white px-4 py-1.5 rounded transition duration-200">
+                    <i class="fas fa-play mr-1"></i> 运行
+                </button>
+                <button @click="showDocs = true"
+                        class="bg-gray-700 hover:bg-gray-600 text-white px-3 py-1.5 rounded transition duration-200 shadow"
+                        title="查看工作流说明">
+                    <i class="fas fa-info-circle mr-1"></i> 说明
+                </button>
+            </div>
+
+            <!-- SVG 连线层 -->
+            <svg class="svg-layer">
+                <path v-for="edge in edges" :key="edge.id"
+                      :d="calculatePath(edge.source, edge.target)"
+                      :class="['path-line',
+                               edge.status === 'active' ? 'path-active' :
+                               edge.status === 'completed' ? 'stroke-gray-400' : 'stroke-gray-700']" />
+            </svg>
+
+            <!-- 节点渲染 -->
+            <div v-for="node in nodes" :key="node.id"
+                 class="absolute z-10 flex flex-col cursor-move select-none"
+                 :style="{ left: node.x + 'px', top: node.y + 'px', width: node.width + 'px' }"
+                 @mousedown="startDrag($event, node)">
+
+                <!-- 状态徽标 -->
+                <div v-if="node.status !== 'idle'"
+                     class="absolute -top-3 -right-3 w-8 h-8 rounded-full flex items-center justify-center shadow-lg z-20 border-2 border-darkBg"
+                     :class="{
+                         'bg-primary': node.status === 'completed',
+                         'bg-amber-400': node.status === 'active',
+                         'bg-warning': node.status === 'blocked'
+                     }">
+                    <i v-if="node.status === 'completed'" class="fas fa-check text-white text-sm"></i>
+                    <i v-if="node.status === 'active'" class="fas fa-spinner fa-spin text-white text-sm"></i>
+                    <i v-if="node.status === 'blocked'" class="fas fa-exclamation text-white text-sm"></i>
+                </div>
+
+                <!-- 节点主体 -->
+                <div class="node-card bg-panelBg rounded-xl border-2 flex items-center p-3 relative"
+                     :class="[
+                         node.status === 'blocked' ? 'pulse-border' :
+                             (node.id === activeNodeId ? 'border-accent' : 'border-gray-700'),
+                         borderLeftClass(node.color)
+                     ]">
+                    <!-- 图标 -->
+                    <div class="w-10 h-10 rounded-lg flex items-center justify-center text-white mr-3 shadow-inner"
+                         :class="iconBgClass(node.color)">
+                        <i :class="node.icon + ' text-xl'"></i>
+                    </div>
+                    <!-- 角色名 + 模型 -->
+                    <div class="flex-1">
+                        <div class="font-bold text-gray-100">{{ node.label }}</div>
+                        <div v-if="node.model" class="mt-1 flex items-center space-x-1">
+                            <span class="bg-gray-800 text-gray-400 text-[10px] px-2 py-0.5 rounded-full border border-gray-700 flex items-center">
+                                <i :class="node.modelIcon + ' mr-1'"></i> {{ node.model }}
+                            </span>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- 管理员解除阻塞按钮 -->
+                <button v-if="isAdminForBlocked(node)"
+                        @click.stop="resolveBlock(node)"
+                        @mousedown.stop
+                        class="mt-2 text-xs bg-amber-600 hover:bg-amber-500 text-white py-1.5 px-3 rounded-lg w-full shadow-lg pointer-events-auto z-20 relative border border-amber-400/30 flex items-center justify-center space-x-1.5 transition-all duration-200">
+                    <i class="fas fa-wrench"></i>
+                    <span>介入解除阻塞</span>
+                </button>
+            </div>
+        </div>
+
+        <!-- 右侧：事件日志面板 -->
+        <div class="w-[480px] bg-panelBg border-l border-gray-800 flex flex-col shadow-2xl z-20">
+            <div class="flex-1 flex flex-col bg-darkBg h-full">
+
+                <!-- 标题栏 + 过滤徽标 -->
+                <div class="px-4 py-3 border-b border-gray-800 font-semibold bg-panelBg shadow-sm text-sm flex items-center justify-between">
+                    <div class="flex items-center">
+                        <i class="fas fa-comments text-gray-400 mr-2"></i> 事件与交互日志
+                    </div>
+                    <span v-if="activeNodeId"
+                          class="text-xs bg-gray-700 px-2 py-1 rounded z-30 relative pointer-events-auto">
+                        过滤: {{ nodeLabel(activeNodeId) }}
+                        <i class="fas fa-times ml-1 cursor-pointer hover:text-white" @click="activeNodeId = null"></i>
+                    </span>
+                </div>
+
+                <!-- 时间线消息列表 -->
+                <div class="flex-1 overflow-y-auto px-3 py-3" ref="chatContainer">
+                    <div class="relative">
+                        <!-- 竖线 -->
+                        <div class="absolute left-10 top-4 bottom-4 w-px bg-gray-700/40"></div>
+
+                        <div v-for="(msg, idx) in filteredMessages" :key="idx"
+                             class="flex items-start gap-3 text-sm py-2.5 relative">
+                            <!-- 左列：头像 -->
+                            <div class="flex-shrink-0 w-20 flex flex-col items-center z-10">
+                                <div class="w-8 h-8 rounded-full flex items-center justify-center shadow-sm"
+                                     :class="logAvatarClass(msg)">
+                                    <i :class="msg.icon || 'fas fa-user'" class="text-xs"></i>
+                                </div>
+                                <span class="text-[10px] text-gray-500 mt-1 text-center leading-tight w-full truncate px-0.5">{{ msg.sender }}</span>
+                            </div>
+                            <!-- 中列：消息正文 + 附件 -->
+                            <div class="flex-1 min-w-0 pt-1">
+                                <div class="text-gray-200 whitespace-pre-line leading-relaxed">{{ msg.content }}</div>
+                                <div v-if="msg.attachment"
+                                     class="mt-1.5 inline-flex items-center bg-gray-800 px-2 py-1 rounded text-xs text-gray-400 border border-gray-700">
+                                    <i class="fas fa-paperclip mr-1.5"></i>
+                                    <span class="truncate max-w-[220px]">{{ msg.attachment }}</span>
+                                </div>
+                            </div>
+                            <!-- 右列：状态图标 -->
+                            <div class="flex-shrink-0 pt-1.5 w-5">
+                                <i v-if="msg.status === 'success'" class="fas fa-check-circle text-primary text-sm"></i>
+                                <i v-else-if="msg.status === 'error'" class="fas fa-times-circle text-red-400 text-sm"></i>
+                                <i v-else-if="msg.status === 'pending'" class="fas fa-hourglass-half text-yellow-400 text-sm"></i>
+                                <i v-else-if="msg.status === 'info'" class="fas fa-info-circle text-gray-500 text-sm"></i>
+                                <i v-else class="fas fa-circle text-gray-700 text-[5px]"></i>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- 底部输入框 -->
+                <div class="p-3 bg-panelBg border-t border-gray-800">
+                    <div class="relative flex items-end">
+                        <textarea v-model="userInput"
+                                  @keydown.enter.exact.prevent="submitRequirement"
+                                  :placeholder="inputPlaceholder"
+                                  rows="3"
+                                  class="w-full bg-gray-900 border text-sm text-white rounded-xl pl-4 pr-10 py-2.5 focus:outline-none focus:border-primary transition resize-none leading-relaxed"
+                                  :class="clarificationResolver ? 'border-amber-500/60 bg-amber-950/20' : 'border-gray-700'"
+                                  :disabled="isRunning && !clarificationResolver"></textarea>
+                        <button @click="submitRequirement"
+                                :disabled="(isRunning && !clarificationResolver) || !userInput"
+                                class="absolute right-2 bottom-2 w-7 h-7 flex items-center justify-center rounded-full bg-primary hover:bg-emerald-600 disabled:bg-gray-700 text-white transition">
+                            <i class="fas fa-arrow-up text-xs"></i>
+                        </button>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- 工作流说明 Modal -->
+        <div v-if="showDocs"
+             class="absolute inset-0 bg-black bg-opacity-60 z-[100] flex items-center justify-center p-4 backdrop-blur-sm"
+             @click="showDocs = false">
+            <div class="bg-panelBg p-6 rounded-2xl border border-gray-700 w-full max-w-xl shadow-2xl relative"
+                 @click.stop>
+                <div class="flex justify-between items-center mb-5 border-b border-gray-700 pb-3">
+                    <h2 class="text-xl font-bold text-white flex items-center">
+                        <i class="fas fa-project-diagram text-accent mr-3"></i> 工作流阶段说明
+                    </h2>
+                    <button @click="showDocs = false" class="text-gray-400 hover:text-white transition-colors">
+                        <i class="fas fa-times text-lg"></i>
+                    </button>
+                </div>
+                <div class="space-y-5 text-gray-300">
+                    <div class="flex items-start">
+                        <div class="w-8 h-8 rounded-full bg-emerald-900/30 text-emerald-400 flex items-center justify-center mr-4 flex-shrink-0 border border-emerald-800">1</div>
+                        <div>
+                            <h3 class="text-emerald-400 font-semibold mb-1 text-base">需求输入与澄清</h3>
+                            <p class="text-sm leading-relaxed">用户提交需求后，项目经理发起多轮澄清对话，生成《需求规格说明书》并移交开发团队。</p>
+                        </div>
+                    </div>
+                    <div class="flex items-start">
+                        <div class="w-8 h-8 rounded-full bg-pink-900/30 text-pink-400 flex items-center justify-center mr-4 flex-shrink-0 border border-pink-800">2</div>
+                        <div>
+                            <h3 class="text-pink-400 font-semibold mb-1 text-base">开发构建</h3>
+                            <p class="text-sm leading-relaxed">开发 Agent 根据需求进行代码编写。如遇环境/依赖报错等<b>管线阻塞</b>，呼叫开发管理员介入解除。</p>
+                        </div>
+                    </div>
+                    <div class="flex items-start">
+                        <div class="w-8 h-8 rounded-full bg-blue-900/30 text-blue-400 flex items-center justify-center mr-4 flex-shrink-0 border border-blue-800">3</div>
+                        <div>
+                            <h3 class="text-blue-400 font-semibold mb-1 text-base">代码审查 → 项目经理审核</h3>
+                            <p class="text-sm leading-relaxed">测试 Agent 执行 Code Review 与自动化测试（复杂场景可多轮反馈修改）。<b>审查通过后向项目经理提交审查报告</b>，由项目经理批准进入部署阶段。</p>
+                        </div>
+                    </div>
+                    <div class="flex items-start">
+                        <div class="w-8 h-8 rounded-full bg-purple-900/30 text-purple-400 flex items-center justify-center mr-4 flex-shrink-0 border border-purple-800">4</div>
+                        <div>
+                            <h3 class="text-purple-400 font-semibold mb-1 text-base">部署交付与验收</h3>
+                            <p class="text-sm leading-relaxed">项目经理下发部署指令，运维 Agent 执行 CI/CD。如遇<b>策略拦截</b>需管理员审批。部署完成后运维向项目经理反馈，PM 归档总结并交付用户验收。</p>
+                        </div>
+                    </div>
+                </div>
+                <div class="mt-6 pt-4 border-t border-gray-700 text-right">
+                    <button @click="showDocs = false"
+                            class="bg-gray-700 hover:bg-gray-600 text-white px-5 py-2 rounded shadow transition-colors text-sm">
+                        我知道了
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+    const { createApp, ref, computed, watch, nextTick } = Vue;
+
+    createApp({
+        setup() {
+            // ─── 响应式状态 ───
+            const isRunning = ref(false);
+            const currentParam = ref('normal');
+            const activeNodeId = ref(null);
+            const userInput = ref('');
+            const chatContainer = ref(null);
+            const canvasRef = ref(null);
+            const showDocs = ref(false);
+            const clarificationResolver = ref(null);
+
+            // ─── 节点默认配置（7 个 Agent） ───
+            const defaultNodes = [
+                { id: 'user',      label: '用户 Agent',       color: 'green',  icon: 'fas fa-user',       x: 60,  y: 260, width: 140, status: 'idle' },
+                { id: 'pm',        label: '项目经理 Agent',   color: 'pink',   icon: 'fas fa-user-tie',   x: 300, y: 260, width: 220, status: 'idle', model: 'gpt-4o',           modelIcon: 'fab fa-microsoft' },
+                { id: 'dev',       label: '开发 Agent',       color: 'blue',   icon: 'fas fa-code',       x: 600, y: 80,  width: 220, status: 'idle', model: 'gemini-2.0-flash', modelIcon: 'fas fa-sparkles' },
+                { id: 'dev_admin', label: '开发管理员 Agent',  color: 'blue',   icon: 'fas fa-tools',      x: 900, y: 30,  width: 180, status: 'idle' },
+                { id: 'test',      label: '测试 Agent',       color: 'purple', icon: 'fas fa-bug',        x: 600, y: 260, width: 220, status: 'idle', model: 'claude-3-7-sonnet', modelIcon: 'fab fa-amazon' },
+                { id: 'ops',       label: '运维 Agent',       color: 'amber',  icon: 'fas fa-server',     x: 600, y: 440, width: 220, status: 'idle', model: 'gpt-4o-mini',      modelIcon: 'fab fa-microsoft' },
+                { id: 'ops_admin', label: '运维管理员 Agent',  color: 'amber',  icon: 'fas fa-shield-alt', x: 900, y: 490, width: 180, status: 'idle' }
+            ];
+
+            const nodes = ref(JSON.parse(JSON.stringify(defaultNodes)));
+
+            // ─── 连线配置（8 条有向边） ───
+            const edges = ref([
+                { id: 'e_user_pm',   source: 'user', target: 'pm',        status: 'idle' },
+                { id: 'e_pm_dev',    source: 'pm',   target: 'dev',       status: 'idle' },
+                { id: 'e_dev_admin', source: 'dev',  target: 'dev_admin', status: 'idle' },
+                { id: 'e_dev_test',  source: 'dev',  target: 'test',      status: 'idle' },
+                { id: 'e_test_pm',   source: 'test', target: 'pm',        status: 'idle' },
+                { id: 'e_pm_ops',    source: 'pm',   target: 'ops',       status: 'idle' },
+                { id: 'e_ops_admin', source: 'ops',  target: 'ops_admin', status: 'idle' },
+                { id: 'e_ops_pm',    source: 'ops',  target: 'pm',        status: 'idle' }
+            ]);
+
+            // ─── 事件消息流 ───
+            const messages = ref([
+                { role: 'system', sender: 'System', icon: 'fas fa-info-circle', content: '工作流已初始化，等待需求输入。', status: 'info' }
+            ]);
+
+            // ─── 颜色映射 ───
+            const colorMap = {
+                green:  { bg: 'bg-emerald-500/20', text: 'text-emerald-400', ring: 'ring-emerald-500/30' },
+                pink:   { bg: 'bg-pink-500/20',    text: 'text-pink-400',    ring: 'ring-pink-500/30' },
+                blue:   { bg: 'bg-blue-500/20',    text: 'text-blue-400',    ring: 'ring-blue-500/30' },
+                purple: { bg: 'bg-violet-500/20',  text: 'text-violet-400',  ring: 'ring-violet-500/30' },
+                amber:  { bg: 'bg-amber-500/20',   text: 'text-amber-400',   ring: 'ring-amber-500/30' }
+            };
+
+            // ─── 辅助方法 ───
+            const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+            const findNode = (id) => nodes.value.find(n => n.id === id);
+
+            const nodeLabel = (id) => {
+                const n = findNode(id);
+                return n ? n.label : id;
+            };
+
+            const updateNodeStatus = (id, status) => {
+                const n = findNode(id);
+                if (n) n.status = status;
+            };
+
+            const updateEdgeStatus = (source, target, status) => {
+                const e = edges.value.find(e => e.source === source && e.target === target);
+                if (e) e.status = status;
+            };
+
+            const addLog = (nodeId, sender, content, attachment = null, status = 'success') => {
+                const node = findNode(nodeId);
+                messages.value.push({
+                    role: 'agent',
+                    nodeId,
+                    sender,
+                    icon: node ? node.icon : 'fas fa-robot',
+                    content,
+                    attachment,
+                    status
+                });
+            };
+
+            const borderLeftClass = (color) => {
+                const map = {
+                    green: 'border-l-emerald-500 border-l-4',
+                    pink: 'border-l-pink-500 border-l-4',
+                    blue: 'border-l-blue-500 border-l-4',
+                    purple: 'border-l-violet-500 border-l-4',
+                    amber: 'border-l-amber-500 border-l-4'
+                };
+                return map[color] || '';
+            };
+
+            const iconBgClass = (color) => {
+                const map = {
+                    green: 'bg-emerald-500',
+                    pink: 'bg-pink-500',
+                    blue: 'bg-blue-500',
+                    purple: 'bg-violet-500',
+                    amber: 'bg-amber-500'
+                };
+                return map[color] || 'bg-gray-600';
+            };
+
+            const logAvatarClass = (msg) => {
+                if (msg.role === 'user') return 'bg-emerald-500/20 text-emerald-400 ring-1 ring-emerald-500/30';
+                if (msg.role === 'system') return 'bg-gray-700 text-gray-400';
+                const node = findNode(msg.nodeId);
+                if (node && colorMap[node.color]) {
+                    const c = colorMap[node.color];
+                    return `${c.bg} ${c.text} ring-1 ${c.ring}`;
+                }
+                return 'bg-gray-700 text-gray-300 ring-1 ring-gray-600';
+            };
+
+            // ─── 计算属性 ───
+            const filteredMessages = computed(() => {
+                if (!activeNodeId.value) return messages.value;
+                return messages.value.filter(m =>
+                    m.role === 'system' ||
+                    m.role === 'user' ||
+                    m.nodeId === activeNodeId.value
+                );
+            });
+
+            const inputPlaceholder = computed(() =>
+                clarificationResolver.value
+                    ? '请回复项目经理的问题以继续澄清...\nEnter 发送'
+                    : '在此输入新需求或指令...\nShift+Enter 换行，Enter 发送'
+            );
+
+            // 自动滚动到底部
+            watch(filteredMessages, () => {
+                nextTick(() => {
+                    if (chatContainer.value) {
+                        chatContainer.value.scrollTop = chatContainer.value.scrollHeight;
+                    }
+                });
+            }, { deep: true });
+
+            // ─── 重置工作流 ───
+            const resetWorkflow = () => {
+                isRunning.value = false;
+                nodes.value = JSON.parse(JSON.stringify(defaultNodes));
+                edges.value.forEach(e => e.status = 'idle');
+                messages.value = [
+                    { role: 'system', sender: 'System', icon: 'fas fa-info-circle', content: '工作流已重置，准备就绪。', status: 'info' }
+                ];
+                activeNodeId.value = null;
+                clarificationResolver.value = null;
+            };
+
+            // ─── 等待用户输入（Promise 挂起） ───
+            const waitForUserInput = () => {
+                return new Promise(resolve => {
+                    clarificationResolver.value = resolve;
+                });
+            };
+
+            // ─── 用户提交 ───
+            const submitRequirement = () => {
+                if (!userInput.value) return;
+                if (isRunning.value && !clarificationResolver.value) return;
+
+                const input = userInput.value;
+                userInput.value = '';
+
+                messages.value.push({
+                    role: 'user',
+                    sender: 'You',
+                    icon: 'fas fa-user',
+                    content: input,
+                    status: 'info'
+                });
+
+                if (clarificationResolver.value) {
+                    const resolve = clarificationResolver.value;
+                    clarificationResolver.value = null;
+                    resolve(input);
+                } else {
+                    startWorkflow(input);
+                }
+            };
+
+            // 工具栏"运行"按钮
+            const handleRun = () => {
+                if (!isRunning.value) {
+                    startWorkflow('开发一个后台管理看板系统');
+                }
+            };
+
+            // ═══════════════════════════════════════════
+            //  核心工作流引擎（PM 中心协调，7 阶段）
+            // ═══════════════════════════════════════════
+            const startWorkflow = async (userReq = '开发一个后台管理看板系统') => {
+                if (isRunning.value) return;
+                resetWorkflow();
+                isRunning.value = true;
+                activeNodeId.value = null;
+
+                // ── 阶段 1：需求输入 ──
+                updateNodeStatus('user', 'active');
+                await sleep(800);
+                messages.value.push({
+                    role: 'user', sender: 'User', icon: 'fas fa-user',
+                    content: userReq, status: 'info'
+                });
+                updateNodeStatus('user', 'completed');
+
+                // ── 阶段 2：需求澄清（user ↔ pm） ──
+                updateEdgeStatus('user', 'pm', 'active');
+                updateNodeStatus('pm', 'active');
+                await sleep(1000);
+                addLog('pm', '项目经理 Agent',
+                    `收到需求 [${userReq}]。开始需求澄清，请用户补充信息...`, null, 'pending');
+
+                const clarifyRounds = currentParam.value === 'simple' ? 1
+                    : currentParam.value === 'normal' ? 2 : 3;
+                const questions = [
+                    '请详细说明系统需要支持哪些核心功能模块？',
+                    '对于用户权限管理、数据展示等功能，有哪些特殊的业务规则需要遵循？',
+                    '系统是否需要对接第三方服务（如支付、消息推送、数据分析）？请列出具体需求。'
+                ];
+
+                for (let i = 0; i < clarifyRounds; i++) {
+                    await sleep(800);
+                    addLog('pm', '项目经理 Agent',
+                        `[澄清 ${i + 1}/${clarifyRounds}] ${questions[i]}`, null, 'pending');
+                    await waitForUserInput();
+                    await sleep(500);
+                    addLog('pm', '项目经理 Agent', `已记录第 ${i + 1} 轮用户补充信息。`);
+                }
+
+                await sleep(600);
+                addLog('pm', '项目经理 Agent',
+                    '需求澄清完成，已输出《需求规格说明书》，移交开发团队。', 'API_Spec_v1.md');
+                updateNodeStatus('pm', 'completed');
+                updateEdgeStatus('user', 'pm', 'completed');
+
+                // ── 阶段 3：开发构建（pm → dev） ──
+                updateEdgeStatus('pm', 'dev', 'active');
+                updateNodeStatus('dev', 'active');
+                await sleep(1500);
+
+                if (currentParam.value === 'normal' || currentParam.value === 'complex') {
+                    // 触发 dev 阻塞 → dev_admin
+                    updateNodeStatus('dev', 'blocked');
+                    updateEdgeStatus('dev', 'dev_admin', 'active');
+                    addLog('dev', '开发 Agent',
+                        'ERROR: Docker 容器启动失败，端口冲突，已挂起流水线，呼叫开发管理员。🔧',
+                        'docker-error.log', 'error');
+                    return; // 等待手动解除
+                } else {
+                    await finishDevToTest();
+                }
+            };
+
+            // ── 开发完成 → 代码审查 → PM 审核 ──
+            const finishDevToTest = async () => {
+                await sleep(1500);
+                addLog('dev', '开发 Agent',
+                    '代码开发完成，已提交至 feature/admin 分支。', 'Commit: 8f3a1b');
+                updateNodeStatus('dev', 'completed');
+                updateEdgeStatus('pm', 'dev', 'completed');
+
+                // ── 阶段 4：代码审查（dev → test） ──
+                updateEdgeStatus('dev', 'test', 'active');
+                updateNodeStatus('test', 'active');
+                await sleep(1200);
+                addLog('test', '测试 Agent',
+                    '开始 Code Review，自动化测试流水线已启动...', null, 'pending');
+
+                if (currentParam.value === 'normal') {
+                    // 一般场景：单元测试失败 → 退回 → 修复 → 回归通过
+                    await sleep(1000);
+                    addLog('test', '测试 Agent',
+                        '自动化测试发现 3 个单元测试失败：用户认证模块鉴权逻辑异常。退回开发修复。',
+                        'test-report-fail.log', 'error');
+                    updateNodeStatus('test', 'idle');
+                    updateNodeStatus('dev', 'active');
+                    await sleep(1200);
+                    addLog('dev', '开发 Agent', '收到测试反馈，正在修复认证模块鉴权问题...');
+                    await sleep(1500);
+                    addLog('dev', '开发 Agent',
+                        '修复完成，已重新提交至 feature/admin 分支。', 'Commit: d91e5f');
+                    updateNodeStatus('dev', 'completed');
+                    updateNodeStatus('test', 'active');
+                    await sleep(1000);
+                    addLog('test', '测试 Agent',
+                        '回归测试通过，全部测试用例 PASS。代码审查通过。✅');
+                } else if (currentParam.value === 'complex') {
+                    // 复杂场景：第 1 轮 Code Review 安全漏洞 + 第 2 轮集成测试失败
+                    await sleep(1000);
+                    addLog('test', '测试 Agent',
+                        '第1轮审查发现：接口缺少参数校验，安全漏洞风险。反馈开发修改。', null, 'error');
+                    updateNodeStatus('test', 'idle');
+                    updateNodeStatus('dev', 'active');
+                    addLog('dev', '开发 Agent', '收到审查意见，正在修复参数校验问题...');
+                    await sleep(1500);
+                    addLog('dev', '开发 Agent',
+                        '修复完成，已提交至 feature/admin 分支。', 'Commit: c72d4e');
+                    updateNodeStatus('dev', 'completed');
+                    updateNodeStatus('test', 'active');
+                    await sleep(1000);
+                    addLog('test', '测试 Agent',
+                        '第2轮审查通过。自动化测试发现 1 个集成测试失败。退回修复。',
+                        'integration-test-fail.log', 'error');
+                    updateNodeStatus('test', 'idle');
+                    updateNodeStatus('dev', 'active');
+                    await sleep(1200);
+                    addLog('dev', '开发 Agent',
+                        '修复集成测试中的接口字段映射问题。', 'Commit: a3f8b2');
+                    updateNodeStatus('dev', 'completed');
+                    updateNodeStatus('test', 'active');
+                    await sleep(1000);
+                    addLog('test', '测试 Agent',
+                        '回归测试全部通过，CI/CD pipeline 绿灯。✅');
+                } else {
+                    // 简单场景：一轮直接通过
+                    await sleep(1000);
+                    addLog('test', '测试 Agent',
+                        'CI/CD pipeline 执行通过，自动化测试无错误。审查通过。✅');
+                }
+
+                // ── test → pm 提交审查报告 ──
+                await sleep(800);
+                updateNodeStatus('test', 'completed');
+                updateEdgeStatus('dev', 'test', 'completed');
+
+                updateEdgeStatus('test', 'pm', 'active');
+                updateNodeStatus('pm', 'active');
+                addLog('test', '测试 Agent',
+                    '向项目经理提交《代码审查报告》：代码质量达标，测试覆盖率92%，建议推进部署。',
+                    'CodeReview_Report.pdf');
+                await sleep(1000);
+                addLog('pm', '项目经理 Agent',
+                    '收到代码审查报告，审核通过。批准进入部署阶段，向运维下发部署指令。');
+                updateNodeStatus('pm', 'completed');
+                updateEdgeStatus('test', 'pm', 'completed');
+
+                // ── 阶段 5：部署上线（pm → ops） ──
+                updateEdgeStatus('pm', 'ops', 'active');
+                updateNodeStatus('ops', 'active');
+                await sleep(1500);
+
+                if (currentParam.value === 'complex') {
+                    // 复杂场景：运维阻塞
+                    updateNodeStatus('ops', 'blocked');
+                    updateEdgeStatus('ops', 'ops_admin', 'active');
+                    addLog('ops', '运维 Agent',
+                        'ERROR: 自动化部署缺少防火墙穿透访问权限，被策略阻断，需运维管理员介入。',
+                        'deploy.log', 'error');
+                    return; // 等待手动解除
+                } else {
+                    await finishOpsToEnd();
+                }
+            };
+
+            // ── 部署完成 → PM 总结 → 用户验收 ──
+            const finishOpsToEnd = async () => {
+                await sleep(1000);
+                addLog('ops', '运维 Agent',
+                    '项目上线部署发布完毕，服务运行正常！', 'https://demo.app/admin');
+                updateNodeStatus('ops', 'completed');
+                updateEdgeStatus('pm', 'ops', 'completed');
+
+                // ── 阶段 6：总结交付（ops → pm） ──
+                updateEdgeStatus('ops', 'pm', 'active');
+                updateNodeStatus('pm', 'active');
+                await sleep(1000);
+                addLog('ops', '运维 Agent',
+                    '向项目经理反馈：部署成功，生产环境运行稳定，附部署报告与访问链接。',
+                    'Deploy_Report.pdf');
+                await sleep(800);
+                addLog('pm', '项目经理 Agent',
+                    '收到部署报告。流程收尾：归档项目文档，生成经验总结报告。',
+                    'Project_Summary_Report.pdf');
+                updateNodeStatus('pm', 'completed');
+                updateEdgeStatus('ops', 'pm', 'completed');
+
+                // ── 阶段 7：用户验证（pm → user） ──
+                updateNodeStatus('user', 'active');
+                await sleep(1000);
+                addLog('user', '用户 Agent',
+                    '收到项目经理交付的总结报告和访问链接。系统验收通过，确认结项。👍');
+                updateNodeStatus('user', 'completed');
+
+                isRunning.value = false;
+            };
+
+            // ─── 管理员解除阻塞 ───
+            const resolveBlock = async (node) => {
+                if (node.id === 'dev_admin') {
+                    const dev = findNode('dev');
+                    if (!dev || dev.status !== 'blocked') return;
+                    updateNodeStatus('dev_admin', 'active');
+                    addLog('dev_admin', '开发管理员 Agent',
+                        '收到阻塞请求。正在查杀占用端口的进程... 修复完成！');
+                    await sleep(1500);
+                    updateNodeStatus('dev_admin', 'completed');
+                    updateEdgeStatus('dev', 'dev_admin', 'completed');
+                    updateNodeStatus('dev', 'active');
+                    addLog('dev', '开发 Agent', '环境已恢复。继续代码构建阶段...');
+                    await finishDevToTest();
+                } else if (node.id === 'ops_admin') {
+                    const ops = findNode('ops');
+                    if (!ops || ops.status !== 'blocked') return;
+                    updateNodeStatus('ops_admin', 'active');
+                    addLog('ops_admin', '运维管理员 Agent',
+                        '收到权限请求，正在审批并开放线上数据库白名单... 审批通过！');
+                    await sleep(1500);
+                    updateNodeStatus('ops_admin', 'completed');
+                    updateEdgeStatus('ops', 'ops_admin', 'completed');
+                    updateNodeStatus('ops', 'active');
+                    addLog('ops', '运维 Agent', '部署权限就绪，继续上线部署...');
+                    await finishOpsToEnd();
+                }
+            };
+
+            const isAdminForBlocked = (node) => {
+                if (node.id === 'dev_admin') {
+                    const dev = findNode('dev');
+                    return dev && dev.status === 'blocked';
+                }
+                if (node.id === 'ops_admin') {
+                    const ops = findNode('ops');
+                    return ops && ops.status === 'blocked';
+                }
+                return false;
+            };
+
+            // ─── 节点拖拽逻辑 ───
+            const draggedNode = ref(null);
+            const dragOffset = ref({ x: 0, y: 0 });
+            const isDragging = ref(false);
+            let startPos = { x: 0, y: 0 };
+
+            const startDrag = (event, node) => {
+                if (event.button !== 0) return;
+                draggedNode.value = node;
+                isDragging.value = false;
+                startPos = { x: event.clientX, y: event.clientY };
+                dragOffset.value = {
+                    x: event.clientX - node.x,
+                    y: event.clientY - node.y
+                };
+                window.addEventListener('mousemove', onDrag);
+                window.addEventListener('mouseup', stopDrag);
+            };
+
+            const onDrag = (event) => {
+                if (!draggedNode.value) return;
+                const dx = event.clientX - startPos.x;
+                const dy = event.clientY - startPos.y;
+                if (!isDragging.value && (Math.abs(dx) > 3 || Math.abs(dy) > 3)) {
+                    isDragging.value = true;
+                }
+                if (isDragging.value) {
+                    draggedNode.value.x = event.clientX - dragOffset.value.x;
+                    draggedNode.value.y = event.clientY - dragOffset.value.y;
+                }
+            };
+
+            const stopDrag = () => {
+                if (draggedNode.value && !isDragging.value) {
+                    selectNode(draggedNode.value);
+                }
+                draggedNode.value = null;
+                isDragging.value = false;
+                window.removeEventListener('mousemove', onDrag);
+                window.removeEventListener('mouseup', stopDrag);
+            };
+
+            const selectNode = (node) => {
+                activeNodeId.value = activeNodeId.value === node.id ? null : node.id;
+            };
+
+            // ─── 画布平移逻辑 ───
+            const startCanvasPan = (event) => {
+                if (event.button !== 0) return;
+                const panStart = { x: event.clientX, y: event.clientY };
+                const snapshot = nodes.value.map(n => ({ id: n.id, x: n.x, y: n.y }));
+                let moved = false;
+
+                const onPanMove = (e) => {
+                    const dx = e.clientX - panStart.x;
+                    const dy = e.clientY - panStart.y;
+                    if (!moved && (Math.abs(dx) > 3 || Math.abs(dy) > 3)) moved = true;
+                    if (moved) {
+                        snapshot.forEach(sp => {
+                            const node = findNode(sp.id);
+                            if (node) {
+                                node.x = sp.x + dx;
+                                node.y = sp.y + dy;
+                            }
+                        });
+                    }
+                };
+                const onPanStop = () => {
+                    window.removeEventListener('mousemove', onPanMove);
+                    window.removeEventListener('mouseup', onPanStop);
+                };
+                window.addEventListener('mousemove', onPanMove);
+                window.addEventListener('mouseup', onPanStop);
+            };
+
+            // ─── 贝塞尔连线计算 ───
+            const calculatePath = (sourceId, targetId) => {
+                const src = findNode(sourceId);
+                const tgt = findNode(targetId);
+                if (!src || !tgt) return '';
+
+                const nodeHeight = 70;
+                const srcCx = src.x + src.width / 2;
+                const srcCy = src.y + nodeHeight / 2;
+                const tgtCx = tgt.x + tgt.width / 2;
+                const tgtCy = tgt.y + nodeHeight / 2;
+                const dx = tgtCx - srcCx;
+                const dy = tgtCy - srcCy;
+
+                let startX, startY, endX, endY;
+
+                if (Math.abs(dx) >= Math.abs(dy)) {
+                    // 水平优先
+                    if (dx > 0) {
+                        startX = src.x + src.width; endX = tgt.x;
+                    } else {
+                        startX = src.x; endX = tgt.x + tgt.width;
+                    }
+                    startY = srcCy; endY = tgtCy;
+                    const cpOff = (endX - startX) * 0.5;
+                    return `M ${startX} ${startY} C ${startX + cpOff} ${startY}, ${endX - cpOff} ${endY}, ${endX} ${endY}`;
+                } else {
+                    // 垂直优先
+                    if (dy > 0) {
+                        startY = src.y + nodeHeight; endY = tgt.y;
+                    } else {
+                        startY = src.y; endY = tgt.y + nodeHeight;
+                    }
+                    startX = srcCx; endX = tgtCx;
+                    const cpOff = (endY - startY) * 0.5;
+                    return `M ${startX} ${startY} C ${startX} ${startY + cpOff}, ${endX} ${endY - cpOff}, ${endX} ${endY}`;
+                }
+            };
+
+            // ─── 导出模板使用的所有属性和方法 ───
+            return {
+                nodes, edges, messages, activeNodeId,
+                isRunning, currentParam, chatContainer, canvasRef,
+                userInput, filteredMessages, showDocs,
+                clarificationResolver, inputPlaceholder,
+                handleRun, startWorkflow, resetWorkflow,
+                submitRequirement, resolveBlock, calculatePath,
+                selectNode, startDrag, startCanvasPan,
+                isAdminForBlocked, logAvatarClass,
+                borderLeftClass, iconBgClass, nodeLabel
+            };
+        }
+    }).mount('#app');
+    </script>
+</body>
+</html>

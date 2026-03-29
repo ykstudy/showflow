@@ -1,0 +1,598 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>多智能体审批工作流组件</title>
+  <!-- Vue 3 -->
+  <script src="https://unpkg.com/vue@3/dist/vue.global.js"></script>
+  <!-- Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- 引入图标 -->
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+  
+  <style>
+    body {
+      background-color: #0f172a; /* 深色工业风背景 */
+      color: #e2e8f0;
+      font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+    }
+    
+    /* 滚动条美化 */
+    ::-webkit-scrollbar { width: 6px; }
+    ::-webkit-scrollbar-track { background: #1e293b; }
+    ::-webkit-scrollbar-thumb { background: #475569; border-radius: 3px; }
+
+    /* 脉冲警告动画 */
+    @keyframes pulse-red {
+      0% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.7); border-color: #ef4444; }
+      70% { box-shadow: 0 0 0 15px rgba(239, 68, 68, 0); border-color: #f87171; }
+      100% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0); border-color: #ef4444; }
+    }
+    .blocked-node {
+      animation: pulse-red 2s infinite;
+      border: 2px solid #ef4444 !important;
+    }
+
+    /* 吸收消失动画 */
+    .shrink-fade-leave-active {
+      transition: all 0.6s cubic-bezier(1.0, 0.5, 0.8, 1.0);
+    }
+    .shrink-fade-leave-to {
+      transform: scale(0.5) translateY(-50px);
+      opacity: 0;
+    }
+
+    /* SVG 连线流光动画 */
+    .flow-line {
+      stroke-dasharray: 10;
+      animation: dash 1s linear infinite;
+    }
+    @keyframes dash {
+      to { stroke-dashoffset: -20; }
+    }
+
+    /* 卡片悬浮发光 */
+    .agent-card {
+      transition: all 0.3s ease;
+      background: rgba(30, 41, 59, 0.7);
+      backdrop-filter: blur(10px);
+    }
+    .agent-card:hover {
+      transform: translateY(-5px) scale(1.02);
+      box-shadow: 0 10px 25px -5px rgba(56, 189, 248, 0.4);
+      border-color: #38bdf8;
+    }
+
+    .active-agent {
+      border: 2px solid #38bdf8;
+      box-shadow: 0 0 20px rgba(56, 189, 248, 0.5);
+    }
+
+    /* 列表平滑过渡 */
+    .list-enter-active, .list-leave-active {
+      transition: all 0.5s ease;
+    }
+    .list-enter-from { opacity: 0; transform: translateX(30px); }
+    .list-leave-to { opacity: 0; transform: translateX(-30px); }
+  </style>
+</head>
+<body class="overflow-hidden h-screen f-screen flex flex-col">
+
+<div id="app" class="flex flex-col h-full w-full p-4 relative">
+  <!-- 头部：标题与场景控制 -->
+  <header class="flex justify-between items-center mb-6 px-4 py-3 bg-slate-800/80 rounded-xl shadow-lg border border-slate-700">
+    <div class="flex items-center gap-3">
+      <i class="fa-solid fa-network-wired text-sky-400 text-2xl"></i>
+      <h1 class="text-2xl font-bold bg-clip-text text-transparent bg-gradient-to-r from-sky-400 to-blue-600">
+        多智能体审批工作流
+      </h1>
+    </div>
+    <div class="flex items-center gap-4">
+      <div v-if="globalBlocked" class="text-red-400 font-bold flex items-center gap-2 animate-pulse">
+        <i class="fa-solid fa-triangle-exclamation"></i>
+        检测到流程阻塞，请管理员介入！
+      </div>
+      <select v-model="currentScenario" @change="resetWorkflow" class="bg-slate-900 border border-slate-600 text-white rounded px-4 py-2 outline-none focus:border-sky-400">
+        <option value="simple">简单场景</option>
+        <option value="normal">一般场景</option>
+        <option value="complex">复杂场景</option>
+      </select>
+    </div>
+  </header>
+
+  <!-- 步骤条 -->
+  <div class="mb-6 px-4">
+    <div class="flex justify-between relative">
+      <div class="absolute top-1/2 left-0 w-full h-1 bg-slate-700 -z-10 transform -translate-y-1/2 rounded"></div>
+      <div class="absolute top-1/2 left-0 h-1 bg-sky-500 -z-10 transform -translate-y-1/2 rounded transition-all duration-500" :style="{ width: progressWidth }"></div>
+      
+      <div v-for="(step, idx) in stages" :key="idx" class="flex flex-col items-center gap-2">
+        <div class="w-10 h-10 rounded-full flex items-center justify-center font-bold text-sm transition-all duration-300 shadow-lg"
+             :class="getStepClass(idx)">
+          <i v-if="idx < currentStageIndex" class="fa-solid fa-check"></i>
+          <span v-else>{{ idx + 1 }}</span>
+        </div>
+        <span class="text-xs font-medium" :class="idx <= currentStageIndex ? 'text-sky-400' : 'text-slate-500'">{{ step.name }}</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- 主体区域：左右结构 -->
+  <main class="flex-1 flex gap-6 overflow-hidden relative">
+
+    <!-- 需求输入层 (绝对定位浮层) -->
+    <transition name="shrink-fade">
+      <div v-if="showInputPanel" class="absolute inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-sm">
+        <div class="bg-slate-800 p-8 rounded-2xl shadow-2xl border border-sky-500/30 w-1/3">
+          <h2 class="text-xl font-bold mb-4 flex items-center gap-2 text-sky-400">
+            <i class="fa-solid fa-wand-magic-sparkles"></i> 提交新需求
+          </h2>
+          <textarea v-model="requirementInput" rows="4" class="w-full bg-slate-900 border border-slate-600 rounded-lg p-3 text-white focus:outline-none focus:border-sky-400 mb-4 transition-colors" placeholder="请输入您的初始需求..."></textarea>
+          <div class="flex justify-end">
+            <button @click="submitRequirement" class="bg-gradient-to-r from-sky-500 to-blue-600 hover:from-sky-400 hover:to-blue-500 text-white px-6 py-2 rounded-lg font-bold shadow-lg transform active:scale-95 transition-all">
+              开始工作流 <i class="fa-solid fa-arrow-right ml-1"></i>
+            </button>
+          </div>
+        </div>
+      </div>
+    </transition>
+
+    <!-- 左侧：节点与连线 (Canvas/SVG层及DOM) -->
+    <div class="flex-[2] relative bg-slate-800/50 rounded-2xl border border-slate-700 p-8 flex items-center justify-center">
+      
+      <!-- SVG 连线层 -->
+      <svg class="absolute inset-0 w-full h-full pointer-events-none" id="workflow-svg">
+        <defs>
+          <linearGradient id="glow" x1="0%" y1="0%" x2="100%" y2="0%">
+            <stop offset="0%" stop-color="#38bdf8" />
+            <stop offset="100%" stop-color="#818cf8" />
+          </linearGradient>
+        </defs>
+      </svg>
+
+      <!-- 节点网格 -->
+      <div class="grid grid-cols-3 gap-12 w-full h-full relative z-10">
+        <div v-for="agent in agents" :key="agent.id" :id="'node-'+agent.id"
+             @click="filterEvents(agent.id)"
+             class="agent-card rounded-xl border border-slate-600 p-5 flex flex-col cursor-pointer relative"
+             :class="{
+               'active-agent': isAgentActive(agent.id),
+               'blocked-node': agent.status === 'blocked',
+               'opacity-50': selectedFilter && selectedFilter !== agent.id
+             }">
+             
+          <!-- 卡片头 -->
+          <div class="flex items-center gap-4 mb-3">
+            <div class="w-12 h-12 rounded-full border-2 border-slate-500 flex items-center justify-center bg-slate-700 text-xl shadow-inner"
+                 :class="getAgentIconClass(agent)">
+              <i :class="agent.icon"></i>
+            </div>
+            <div>
+              <h3 class="font-bold text-lg text-slate-100">{{ agent.role }}</h3>
+              <span class="text-xs px-2 py-1 rounded-full font-medium" :class="getStatusBadgeClass(agent.status)">
+                {{ statusText(agent.status) }}
+              </span>
+            </div>
+          </div>
+          
+          <!-- 任务与产出 -->
+          <div class="flex-1 space-y-2 text-sm z-10">
+            <p class="text-slate-300"><strong>任务:</strong> {{ agent.currentTask || '待命' }}</p>
+            <p v-if="agent.artifact" class="text-sky-300 flex items-center gap-1">
+              <i class="fa-solid fa-file-code"></i> 
+              <span class="truncate" :title="agent.artifact">{{ agent.artifact }}</span>
+            </p>
+          </div>
+
+          <!-- 解除阻塞按钮 (仅管理员可见) -->
+          <button v-if="agent.id === 'admin' && globalBlocked" 
+                  @click.stop="resolveBlock"
+                  class="mt-3 bg-red-500 hover:bg-red-400 text-white font-bold py-2 rounded shadow flex justify-center items-center gap-2 transition-all active:scale-95">
+            <i class="fa-solid fa-unlock"></i> 解除系统阻塞
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 右侧：事件时间轴 -->
+    <div class="flex-1 bg-slate-800/50 rounded-2xl border border-slate-700 flex flex-col overflow-hidden">
+      <div class="p-4 border-b border-slate-700 flex justify-between items-center bg-slate-800/80">
+        <h3 class="font-bold text-lg flex items-center gap-2">
+          <i class="fa-solid fa-list-timeline text-sky-400"></i> 事件日志
+        </h3>
+        <button v-if="selectedFilter" @click="selectedFilter = null" class="text-xs text-slate-400 hover:text-white flex items-center gap-1 bg-slate-700 px-2 py-1 rounded transition-colors">
+          <i class="fa-solid fa-filter-circle-xmark"></i> 取消筛选
+        </button>
+      </div>
+      <div class="flex-1 overflow-y-auto p-4 space-y-4" id="timeline-container">
+        <transition-group name="list">
+          <div v-for="event in filteredEvents" :key="event.id" class="flex gap-4 group">
+            <div class="text-xs text-slate-400 whitespace-nowrap pt-1 font-mono">{{ event.time }}</div>
+            <div class="relative flex-1 bg-slate-700/50 rounded p-3 border border-slate-600 group-hover:border-sky-500 transition-colors">
+              <div class="absolute -left-2 top-3 w-3 h-3 rounded-full border-2 border-slate-800" :class="getEventNodeColor(event.type)"></div>
+              <div class="text-sm font-bold mb-1" :class="getEventTextColor(event.type)">
+                [{{ getAgentName(event.agentId) }}] {{ event.title }}
+              </div>
+              <div class="text-sm text-slate-300">{{ event.content }}</div>
+            </div>
+          </div>
+        </transition-group>
+        <div v-if="filteredEvents.length === 0" class="text-center text-slate-500 py-10">
+          暂无事件记录
+        </div>
+      </div>
+    </div>
+
+  </main>
+</div>
+
+<script>
+  const { createApp, ref, computed, onMounted, nextTick } = Vue;
+
+  const STAGES = [
+    { id: 'input', name: '需求输入' },
+    { id: 'clarify', name: '需求澄清' },
+    { id: 'dev', name: '开发构建' },
+    { id: 'review', name: '代码审查' },
+    { id: 'deploy', name: '部署上线' },
+    { id: 'summary', name: '总结交付' },
+    { id: 'verify', name: '用户验证' }
+  ];
+
+  const SCENARIO_CONFIG = {
+    simple: { clarifyRounds: 1, devBlock: false, reviewRounds: 1, deployBlock: false },
+    normal: { clarifyRounds: 2, devBlock: true, reviewRounds: 1, deployBlock: true },
+    complex: { clarifyRounds: 3, devBlock: true, reviewRounds: 2, deployBlock: true }
+  };
+
+  createApp({
+    setup() {
+      // 核心状态
+      const currentScenario = ref('simple');
+      const showInputPanel = ref(true);
+      const requirementInput = ref('');
+      
+      const stages = ref(STAGES);
+      const currentStageIndex = ref(-1); // -1 means initial
+      
+      const globalBlocked = ref(false);
+      const selectedFilter = ref(null);
+      
+      // Agent 初始定义
+      const initialAgents = [
+        { id: 'user', role: '用户Agent', icon: 'fa-user-tie', status: 'idle', currentTask: '', artifact: '' },
+        { id: 'pm', role: '项目经理Agent', icon: 'fa-user-pen', status: 'idle', currentTask: '', artifact: '' },
+        { id: 'dev', role: '开发Agent', icon: 'fa-laptop-code', status: 'idle', currentTask: '', artifact: '' },
+        { id: 'test', role: '测试Agent', icon: 'fa-vial', status: 'idle', currentTask: '', artifact: '' },
+        { id: 'ops', role: '运维Agent', icon: 'fa-server', status: 'idle', currentTask: '', artifact: '' },
+        { id: 'admin', role: '管理员Agent', icon: 'fa-shield-halved', status: 'idle', currentTask: '', artifact: '' }
+      ];
+      const agents = ref(JSON.parse(JSON.stringify(initialAgents)));
+      const events = ref([]);
+      
+      let eventIdCounter = 1;
+      let workflowTimer = null;
+      let internalStep = 0; // 用来控制同一阶段内的子步骤(如循环/阻塞)
+
+      // 计算属性
+      const progressWidth = computed(() => {
+        if (currentStageIndex.value < 0) return '0%';
+        const p = (currentStageIndex.value / (stages.value.length - 1)) * 100;
+        return `${p}%`;
+      });
+      
+      const filteredEvents = computed(() => {
+        let evts = [...events.value].reverse(); // 最新在上
+        if (selectedFilter.value) {
+          evts = evts.filter(e => e.agentId === selectedFilter.value || e.targetAgentId === selectedFilter.value);
+        }
+        return evts;
+      });
+
+      // 帮助函数
+      const updateAgent = (id, updates) => {
+        const ag = agents.value.find(a => a.id === id);
+        if (ag) Object.assign(ag, updates);
+      };
+
+      const addEvent = (agentId, type, title, content, targetAgentId = null) => {
+        const time = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+        events.value.push({ id: eventIdCounter++, time, agentId, type, title, content, targetAgentId });
+        nextTick(() => {
+          // auto scroll timeline (since rendered bottom-up by reverse, we scroll to top)
+          const cont = document.getElementById('timeline-container');
+          if (cont) cont.scrollTop = 0;
+        });
+      };
+
+      // UI 获取类函数
+      const getAgentName = (id) => agents.value.find(a => a.id === id)?.role || '系统';
+      
+      const getStepClass = (idx) => {
+        if (idx < currentStageIndex.value) return 'bg-sky-500 text-white shadow-sky-500/50';
+        if (idx === currentStageIndex.value) {
+          if (globalBlocked.value) return 'bg-red-500 text-white animate-pulse shadow-red-500/50';
+          return 'bg-sky-400 text-white shadow-sky-400/50 ring-4 ring-sky-500/30';
+        }
+        return 'bg-slate-700 text-slate-400';
+      };
+
+      const getAgentIconClass = (agent) => {
+        if (agent.status === 'blocked') return 'text-red-400 border-red-500';
+        if (agent.status === 'working') return 'text-sky-400 border-sky-400 ring-2 ring-sky-400/50';
+        if (agent.status === 'completed') return 'text-emerald-400 border-emerald-500';
+        return 'text-slate-400';
+      };
+
+      const statusText = (status) => ({ 'idle':'待命', 'working':'工作中', 'blocked':'阻塞', 'completed':'完成' }[status] || '待命');
+      
+      const getStatusBadgeClass = (status) => ({
+        'idle': 'bg-slate-700 text-slate-300',
+        'working': 'bg-sky-500/20 text-sky-400 border border-sky-500/50',
+        'blocked': 'bg-red-500/20 text-red-400 border border-red-500/50 animate-pulse',
+        'completed': 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/50'
+      }[status]);
+
+      const getEventNodeColor = (type) => ({
+        'info': 'bg-sky-400', 'warning': 'bg-yellow-400', 'error': 'bg-red-500', 'success': 'bg-emerald-400'
+      }[type] || 'bg-slate-400');
+
+      const getEventTextColor = (type) => ({
+        'info': 'text-sky-300', 'warning': 'text-yellow-300', 'error': 'text-red-400', 'success': 'text-emerald-300'
+      }[type] || 'text-slate-300');
+
+      const isAgentActive = (id) => {
+        return agents.value.find(a => a.id === id)?.status === 'working';
+      };
+
+      const filterEvents = (id) => {
+        selectedFilter.value = selectedFilter.value === id ? null : id;
+      };
+
+      // == 工作流核心逻辑 ==
+      const submitRequirement = () => {
+        if(!requirementInput.value.trim()) requirementInput.value = "生成一个带有鉴权的报表展示页面需求";
+        showInputPanel.value = false;
+        
+        // Timeout 等待动画消失
+        setTimeout(() => {
+          startStage(0); // 启动第一个阶段
+        }, 600);
+      };
+
+      const resetWorkflow = () => {
+        clearTimeout(workflowTimer);
+        currentStageIndex.value = -1;
+        events.value = [];
+        showInputPanel.value = true;
+        globalBlocked.value = false;
+        internalStep = 0;
+        agents.value = JSON.parse(JSON.stringify(initialAgents));
+        drawConnections(); // clear
+      };
+
+      const resolveBlock = () => {
+        if (!globalBlocked.value) return;
+        
+        updateAgent('admin', { status: 'working', currentTask: '处理紧急环境/权限问题' });
+        addEvent('admin', 'success', '解除阻塞', '管理员Agent已成功介入并分配权限，环境恢复正常。');
+        
+        setTimeout(() => {
+          updateAgent('admin', { status: 'idle', currentTask: '' });
+          globalBlocked.value = false;
+          
+          if (currentStageIndex.value === 2) {
+            updateAgent('dev', { status: 'working', currentTask: '继续代码开发' });
+            addEvent('dev', 'info', '恢复工作', '阻塞解除，继续开发任务...');
+            scheduleNext(2000, () => progressDevPhase(true)); // resume devs
+          } else if (currentStageIndex.value === 4) {
+            updateAgent('ops', { status: 'working', currentTask: '重新执行CI/CD排队' });
+            addEvent('ops', 'info', '恢复部署', '阻塞解除，重新拉起部署链路...');
+            scheduleNext(2000, () => progressDeployPhase(true)); // resume deploy
+          }
+        }, 1500);
+      };
+
+      const scheduleNext = (ms, callback) => {
+        // SVG 连接线动画控制（这里简单全局渲染流光，可以细化到具体两个节点间）
+        workflowTimer = setTimeout(callback, ms);
+      };
+
+      const startStage = (idx) => {
+        if (idx >= stages.value.length) {
+          // End
+          updateAgent('user', { status: 'completed', currentTask: '验收完毕', artifact: '项目验收确收单.pdf' });
+          return;
+        }
+        currentStageIndex.value = idx;
+        internalStep = 0;
+        const sId = stages.value[idx].id;
+        
+        // 重置所有人状态（如果不为blocked）
+        agents.value.forEach(a => { if (a.status !== 'blocked') { a.status = 'idle'; a.currentTask = ''; }});
+        drawConnections(sId); // 绘制连线
+
+        if (sId === 'input') phaseInput();
+        else if (sId === 'clarify') phaseClarify();
+        else if (sId === 'dev') phaseDev();
+        else if (sId === 'review') phaseReview();
+        else if (sId === 'deploy') phaseDeploy();
+        else if (sId === 'summary') phaseSummary();
+        else if (sId === 'verify') phaseVerify();
+      };
+
+      // 各个阶段逻辑
+      const phaseInput = () => {
+        updateAgent('user', { status: 'working', currentTask: '录入并评估初步需求', artifact: '原始需求.md' });
+        addEvent('user', 'info', '提交需求', `需求已提交：“${requirementInput.value.slice(0, 20)}...”`);
+        scheduleNext(1500, () => startStage(1));
+      };
+
+      const phaseClarify = () => {
+        const config = SCENARIO_CONFIG[currentScenario.value];
+        const rounds = config.clarifyRounds;
+        
+        const doRound = (r) => {
+          if (r > rounds) {
+            updateAgent('pm', { status: 'completed', artifact: '正式PRD文档.docx' });
+            addEvent('pm', 'success', '产出文档', '需求澄清完毕，已输出标准《PRD需求说明书》');
+            scheduleNext(2000, () => startStage(2));
+            return;
+          }
+          updateAgent('pm', { status: 'working', currentTask: `与用户澄清需求 (第${r}/${rounds}轮)` });
+          updateAgent('user', { status: 'working', currentTask: `回复PM疑问 (第${r}/${rounds}轮)` });
+          addEvent('pm', 'info', '发起疑问', `针对细节点${r}提出讨论`, 'user');
+          
+          scheduleNext(1500, () => {
+            addEvent('user', 'info', '回复疑问', `确认细节${r}的业务期望`, 'pm');
+            scheduleNext(1500, () => doRound(r + 1));
+          });
+        };
+        doRound(1);
+      };
+
+      const phaseDev = () => {
+        updateAgent('dev', { status: 'working', currentTask: '初始化脚手架与代码编写' });
+        addEvent('dev', 'info', '开始开发', '脚手架搭建完毕，开始功能模块编写...');
+        scheduleNext(2000, () => progressDevPhase(false));
+      };
+      const progressDevPhase = (resumed) => {
+        const config = SCENARIO_CONFIG[currentScenario.value];
+        if (!resumed && config.devBlock) {
+          globalBlocked.value = true;
+          updateAgent('dev', { status: 'blocked', currentTask: '等待基础设施资源就绪' });
+          addEvent('dev', 'error', '环境阻塞', 'Docker配置失败，请求网关权限阻塞。等待运维或管理员介入。', 'admin');
+          return; // Wait for admin
+        }
+        updateAgent('dev', { status: 'completed', artifact: '开发分支代码 (feature-v1)' });
+        addEvent('dev', 'success', '开发完成', '代码已提交至仓库，输出《设计说明》与API口令。');
+        scheduleNext(2000, () => startStage(3));
+      };
+
+      const phaseReview = () => {
+        const config = SCENARIO_CONFIG[currentScenario.value];
+        const rounds = config.reviewRounds;
+        
+        const doReviewRound = (r) => {
+          if (r > rounds) {
+            updateAgent('test', { status: 'completed', artifact: '合并许可与测试用例.xls' });
+            addEvent('test', 'success', '审查通过', '代码规范及逻辑无误，批准合并至测试和主干分支。');
+            scheduleNext(2000, () => startStage(4));
+            return;
+          }
+          updateAgent('test', { status: 'working', currentTask: `执行Code Review (第${r}/${rounds}轮)` });
+          updateAgent('dev', { status: 'working', currentTask: `响应审查修复代码` });
+          
+          addEvent('test', 'warning', '反馈意见', `发现${r * 2}处规范警告，待修复。`);
+          scheduleNext(2000, () => {
+            addEvent('dev', 'info', '修复提交', `修复第${r}轮反馈的代码缺陷。`);
+            scheduleNext(1500, () => doReviewRound(r + 1));
+          });
+        };
+        doReviewRound(1);
+      };
+
+      const phaseDeploy = () => {
+        updateAgent('ops', { status: 'working', currentTask: '打包构建与CI/CD部署' });
+        addEvent('ops', 'info', '开始部署', '拉取主干分支进行Docker镜像打包...');
+        scheduleNext(2000, () => progressDeployPhase(false));
+      };
+      
+      const progressDeployPhase = (resumed) => {
+        const config = SCENARIO_CONFIG[currentScenario.value];
+        if (!resumed && config.deployBlock) {
+          globalBlocked.value = true;
+          updateAgent('ops', { status: 'blocked', currentTask: '容器集群调度失败' });
+          addEvent('ops', 'error', '部署失败', '线上K8s集群资源不足/配置冲突，容器无法启动。', 'admin');
+          return;
+        }
+        updateAgent('ops', { status: 'completed', artifact: '线上访问链接 (v1.0)' });
+        addEvent('ops', 'success', '上线完成', '配置平滑切换完成，业务已对外暴露。');
+        scheduleNext(2000, () => startStage(5));
+      };
+
+      const phaseSummary = () => {
+        updateAgent('pm', { status: 'working', currentTask: '整理经验与复盘报告' });
+        addEvent('pm', 'info', '编写报告', '根据本次迭代收集各角色投入与缺陷数据...');
+        scheduleNext(2000, () => {
+          updateAgent('pm', { status: 'completed', artifact: '迭代总结报告.pdf' });
+          addEvent('pm', 'success', '交付总结', '报告生成完毕，同步至项目知识库。');
+          scheduleNext(2000, () => startStage(6));
+        });
+      };
+
+      const phaseVerify = () => {
+        updateAgent('user', { status: 'working', currentTask: '线上业务功能验收' });
+        addEvent('user', 'info', '业务验收', '对线上访问链接进行最后的功能验证...');
+        scheduleNext(2000, () => {
+          updateAgent('user', { status: 'completed', artifact: '验收通过回执' });
+          addEvent('user', 'success', '流程结束', '验证通过，工作流正式闭环完成！');
+          // No next stage
+        });
+      };
+
+      // == SVG 连线高亮渲染模拟 ==
+      const activeConnections = {
+        'input': [['user', 'user']],
+        'clarify': [['user', 'pm'], ['pm', 'user']],
+        'dev': [['pm', 'dev'], ['dev', 'admin']], // admin is target for block
+        'review': [['dev', 'test'], ['test', 'dev']],
+        'deploy': [['test', 'ops'], ['ops', 'admin']],
+        'summary': [['ops', 'pm'], ['pm', 'user']],
+        'verify': [['pm', 'user'], ['user', 'user']]
+      };
+
+      const drawConnections = (stageId = null) => {
+        const svg = document.getElementById('workflow-svg');
+        if (!svg) return;
+        svg.innerHTML = `
+          <defs>
+            <linearGradient id="glowLine" x1="0%" y1="0%" x2="100%" y2="0%">
+              <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.8"/>
+              <stop offset="100%" stop-color="#818cf8" stop-opacity="0.8"/>
+            </linearGradient>
+            <marker id="arrow" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 0 L 10 5 L 0 10 z" fill="#38bdf8"/>
+            </marker>
+          </defs>
+        `;
+
+        if (!stageId) return;
+        const links = activeConnections[stageId];
+        if (!links) return;
+
+        // In a real robust system, use getBoundingClientRect for nodes.
+        // Doing fixed simplified overlay for visual effect in this demo.
+        const positions = {
+          user: {x: '16%', y: '25%'}, pm: {x: '50%', y: '25%'}, admin: {x: '84%', y: '25%'},
+          dev: {x: '16%', y: '75%'}, test: {x: '50%', y: '75%'}, ops: {x: '84%', y: '75%'}
+        };
+
+        links.forEach(([from, to]) => {
+          if (from === to) return;
+          const p1 = positions[from]; const p2 = positions[to];
+          // Simple straight lines
+          const line = `
+            <line x1="${p1.x}" y1="${p1.y}" x2="${p2.x}" y2="${p2.y}" 
+                  stroke="url(#glowLine)" stroke-width="2" 
+                  stroke-dasharray="5,5" class="flow-line" marker-end="url(#arrow)"/>
+          `;
+          svg.innerHTML += line;
+        });
+      };
+
+      return {
+        stages, currentStageIndex, currentScenario,
+        showInputPanel, requirementInput, submitRequirement, resetWorkflow,
+        agents, events, globalBlocked,
+        resolveBlock, progressWidth, getStepClass, 
+        filteredEvents, selectedFilter, filterEvents,
+        getAgentName, getAgentIconClass, statusText, getStatusBadgeClass,
+        getEventNodeColor, getEventTextColor, isAgentActive
+      };
+    }
+  }).mount('#app');
+</script>
+</body>
+</html>

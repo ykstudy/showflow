@@ -1,0 +1,1452 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>多智能体审批工作流 - DeerFlow</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://unpkg.com/vue@3/dist/vue.global.js"></script>
+  <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css" rel="stylesheet">
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; }
+
+    .canvas-grid {
+      background-image: radial-gradient(circle, rgba(255,255,255,0.08) 1px, transparent 1px);
+      background-size: 20px 20px;
+    }
+
+    @keyframes dashFlow {
+      to { stroke-dashoffset: -10; }
+    }
+    .edge-flow {
+      animation: dashFlow 1s linear infinite;
+    }
+
+    @keyframes pulseBorder {
+      0%, 100% { box-shadow: 0 0 0 2px rgba(239, 68, 68, 0.2); }
+      50% { box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.8); }
+    }
+    .pulse-border {
+      animation: pulseBorder 1.5s ease-in-out infinite;
+    }
+
+    .node-card {
+      transition: transform 0.2s ease, box-shadow 0.2s ease;
+      cursor: grab;
+      user-select: none;
+    }
+    .node-card:hover {
+      transform: translateY(-2px);
+      box-shadow: 0 8px 25px rgba(0,0,0,0.4);
+    }
+    .node-card.dragging {
+      cursor: grabbing;
+      z-index: 100 !important;
+    }
+
+    .log-scroll::-webkit-scrollbar { width: 6px; }
+    .log-scroll::-webkit-scrollbar-track { background: transparent; }
+    .log-scroll::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.15); border-radius: 3px; }
+    .log-scroll::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,0.25); }
+
+    .input-clarification {
+      border-color: #f59e0b !important;
+      background-color: rgba(245, 158, 11, 0.06) !important;
+    }
+
+    .modal-backdrop {
+      backdrop-filter: blur(4px);
+      -webkit-backdrop-filter: blur(4px);
+    }
+
+    @keyframes fadeIn {
+      from { opacity: 0; transform: scale(0.95); }
+      to { opacity: 1; transform: scale(1); }
+    }
+    .modal-enter {
+      animation: fadeIn 0.2s ease-out;
+    }
+
+    @keyframes dotPulse {
+      0%, 100% { opacity: 0.4; }
+      50% { opacity: 1; }
+    }
+    .dot-pulse {
+      animation: dotPulse 1.5s ease-in-out infinite;
+    }
+
+    @keyframes streamCursor {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0; }
+    }
+    .stream-cursor::after {
+      content: '▊';
+      animation: streamCursor 0.8s ease-in-out infinite;
+      color: #10b981;
+      font-size: 0.75rem;
+    }
+
+    /* Toggle switch */
+    .toggle-track {
+      width: 44px; height: 24px; border-radius: 12px;
+      transition: background-color 0.2s;
+      cursor: pointer; position: relative;
+    }
+    .toggle-thumb {
+      width: 18px; height: 18px; border-radius: 50%;
+      background: white; position: absolute; top: 3px;
+      transition: left 0.2s; box-shadow: 0 1px 3px rgba(0,0,0,0.3);
+    }
+  </style>
+</head>
+<body class="bg-gray-900 text-white overflow-hidden">
+
+<div id="app" class="h-screen flex">
+  <!-- 左侧：工作流画布 -->
+  <div class="flex-1 relative overflow-hidden canvas-grid"
+       @mousedown.self="onCanvasMouseDown"
+       @mousemove="onMouseMove"
+       @mouseup="onMouseUp">
+
+    <!-- 顶部工具栏 -->
+    <div class="absolute top-0 left-0 right-0 z-30 flex items-center gap-3 px-5 py-3 bg-gray-900/80 border-b border-gray-700/50"
+         style="backdrop-filter:blur(8px)">
+      <h1 class="text-base font-semibold text-gray-200 mr-1">
+        <i class="fas fa-project-diagram mr-1.5 text-emerald-400"></i>多智能体工作流
+      </h1>
+
+      <!-- 模式切换 -->
+      <div class="flex items-center gap-2 px-2 py-1 rounded-lg bg-gray-800/80 border border-gray-700/50">
+        <span class="text-xs" :class="isLiveMode ? 'text-gray-500' : 'text-emerald-400 font-medium'">Mock</span>
+        <div class="toggle-track" :class="isLiveMode ? 'bg-cyan-600' : 'bg-gray-600'" @click="toggleMode">
+          <div class="toggle-thumb" :style="{ left: isLiveMode ? '23px' : '3px' }"></div>
+        </div>
+        <span class="text-xs" :class="isLiveMode ? 'text-cyan-400 font-medium' : 'text-gray-500'">Live</span>
+      </div>
+
+      <!-- 场景选择 (Mock模式) -->
+      <select v-if="!isLiveMode" v-model="scenario" @change="resetWorkflow"
+              class="bg-gray-800 border border-gray-600 rounded-lg px-3 py-1.5 text-sm text-gray-200 focus:outline-none focus:border-emerald-500">
+        <option value="simple">简单场景</option>
+        <option value="normal">一般场景</option>
+        <option value="complex">复杂场景</option>
+      </select>
+
+      <!-- 模型选择 (Live模式) -->
+      <select v-if="isLiveMode && availableModels.length > 0" v-model="selectedModel"
+              class="bg-gray-800 border border-gray-600 rounded-lg px-3 py-1.5 text-sm text-gray-200 focus:outline-none focus:border-cyan-500">
+        <option v-for="m in availableModels" :key="m.name" :value="m.name">{{ m.display_name || m.name }}</option>
+      </select>
+
+      <button @click="onRunClick"
+              :disabled="isRunning"
+              class="px-4 py-1.5 rounded-lg text-sm font-medium transition-all"
+              :class="isRunning ? 'bg-gray-700 text-gray-500 cursor-not-allowed' : 'bg-emerald-600 hover:bg-emerald-500 text-white'">
+        <i class="fas fa-play mr-1.5"></i>运行
+      </button>
+
+      <button @click="showSettings = true"
+              class="px-3 py-1.5 rounded-lg text-sm text-gray-300 bg-gray-800 border border-gray-600 hover:border-gray-500 transition-colors">
+        <i class="fas fa-cog mr-1"></i>设置
+      </button>
+
+      <button @click="showModal = true"
+              class="px-3 py-1.5 rounded-lg text-sm text-gray-300 bg-gray-800 border border-gray-600 hover:border-gray-500 transition-colors">
+        <i class="fas fa-info-circle mr-1"></i>说明
+      </button>
+
+      <!-- 连接状态 -->
+      <div class="ml-auto flex items-center gap-1.5">
+        <span class="w-2 h-2 rounded-full" :class="connectionDotClass"></span>
+        <span class="text-[11px]" :class="connectionTextClass">{{ connectionLabel }}</span>
+      </div>
+    </div>
+
+    <!-- SVG 连线层 -->
+    <svg class="absolute inset-0 w-full h-full" style="pointer-events:none; z-index:5;">
+      <path v-for="edge in edges" :key="edge.id"
+            :d="getEdgePath(edge)"
+            :stroke="edgeStroke(edge)"
+            stroke-width="2"
+            fill="none"
+            :stroke-dasharray="edge.status === 'active' ? '5,5' : 'none'"
+            :class="{ 'edge-flow': edge.status === 'active' }"
+      />
+    </svg>
+
+    <!-- 节点层 -->
+    <div v-for="node in nodes" :key="node.id"
+         class="absolute z-10"
+         :style="{ left: node.x + 'px', top: node.y + 'px' }">
+      <div class="node-card relative bg-gray-800 rounded-xl overflow-hidden border border-gray-700/60"
+           :class="[
+             dragState.nodeId === node.id && dragState.moved ? 'dragging' : '',
+             node.status === 'blocked' ? 'pulse-border' : '',
+             activeNodeId === node.id ? 'ring-2 ring-emerald-400/60' : ''
+           ]"
+           :style="{ width: NODE_W + 'px' }"
+           @mousedown.prevent="onNodeMouseDown($event, node)">
+        <div class="absolute left-0 top-0 bottom-0 w-1" :class="'bg-' + node.color + '-500'"></div>
+        <div class="flex items-center gap-3 px-3 py-2.5 pl-4">
+          <div class="w-10 h-10 rounded-lg flex items-center justify-center flex-shrink-0"
+               :class="'bg-' + node.color + '-500'">
+            <i :class="['fas', node.icon, 'text-white text-sm']"></i>
+          </div>
+          <div class="min-w-0">
+            <div class="font-bold text-sm text-white truncate">{{ node.name }}</div>
+            <span v-if="node.model"
+                  class="inline-block mt-0.5 px-1.5 py-0 rounded-full text-[10px] bg-gray-700 text-gray-400 leading-4">
+              {{ node.model }}
+            </span>
+          </div>
+        </div>
+        <div v-if="node.status !== 'idle'"
+             class="absolute -top-3 -right-3 w-8 h-8 rounded-full border-2 border-gray-900 flex items-center justify-center text-xs"
+             :class="statusBadgeClass(node.status)">
+          <i v-if="node.status === 'completed'" class="fas fa-check"></i>
+          <i v-else-if="node.status === 'active'" class="fas fa-spinner fa-spin"></i>
+          <i v-else-if="node.status === 'blocked'" class="fas fa-exclamation"></i>
+        </div>
+      </div>
+      <button v-if="showBlockButton(node.id)"
+              @click.stop="resolveBlock(node.id)"
+              class="mt-2 w-full px-3 py-2 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-medium transition-colors flex items-center justify-center gap-1.5"
+              :style="{ width: NODE_W + 'px' }">
+        <i class="fas fa-wrench"></i>介入解除阻塞
+      </button>
+    </div>
+  </div>
+
+  <!-- 右侧：事件日志面板 -->
+  <div class="w-[480px] flex flex-col border-l border-gray-700/60 bg-gray-800 flex-shrink-0">
+    <!-- 标题栏 -->
+    <div class="px-4 py-3 border-b border-gray-700/60 flex items-center justify-between">
+      <div class="flex items-center gap-2">
+        <h2 class="text-sm font-semibold text-gray-200">
+          <i class="fas fa-stream mr-1.5 text-gray-400"></i>事件日志
+        </h2>
+        <span class="px-1.5 py-0.5 rounded text-[10px] font-medium"
+              :class="isLiveMode ? 'bg-cyan-900/50 text-cyan-400 border border-cyan-700/50' : 'bg-gray-700 text-gray-400'">
+          {{ isLiveMode ? 'LIVE' : 'MOCK' }}
+        </span>
+      </div>
+      <div class="flex items-center gap-1.5">
+        <button v-for="node in nodes" :key="node.id"
+                @click="toggleNodeFilter(node.id)"
+                class="w-6 h-6 rounded-full flex items-center justify-center transition-all"
+                :class="[
+                  activeNodeId === node.id ? 'ring-2 ring-white scale-110' : 'opacity-60 hover:opacity-100',
+                  'bg-' + node.color + '-500'
+                ]"
+                :title="node.name">
+          <i :class="['fas', node.icon, 'text-white']" style="font-size:9px"></i>
+        </button>
+        <button v-if="activeNodeId"
+                @click="activeNodeId = null"
+                class="w-6 h-6 rounded-full bg-gray-600 flex items-center justify-center text-gray-300 hover:bg-gray-500 ml-1">
+          <i class="fas fa-times" style="font-size:9px"></i>
+        </button>
+      </div>
+    </div>
+
+    <!-- 消息列表 -->
+    <div ref="logListRef" class="flex-1 overflow-y-auto log-scroll px-4 py-3 relative">
+      <div v-if="filteredMessages.length === 0" class="text-center text-gray-500 text-sm mt-20">
+        <i class="fas fa-inbox text-2xl mb-2 block"></i>
+        暂无日志消息
+      </div>
+      <div v-for="(msg, idx) in filteredMessages" :key="msg.id" class="relative flex gap-3 pb-4">
+        <div v-if="idx < filteredMessages.length - 1"
+             class="absolute left-[19px] top-10 bottom-0 w-px bg-gray-700/50"></div>
+        <div class="flex flex-col items-center flex-shrink-0" style="width:80px">
+          <div class="w-10 h-10 rounded-full flex items-center justify-center text-white text-xs"
+               :class="logAvatarBg(msg.agent)">
+            <i :class="['fas', logAvatarIcon(msg.agent)]"></i>
+          </div>
+          <span class="text-[10px] text-gray-500 mt-1 truncate w-full text-center">{{ logAgentName(msg.agent) }}</span>
+        </div>
+        <div class="flex-1 min-w-0 pt-1">
+          <div class="text-sm text-gray-200 leading-relaxed whitespace-pre-wrap break-words"
+               :class="{ 'stream-cursor': msg.streaming }">{{ msg.text }}</div>
+          <div v-if="msg.attachment"
+               class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-gray-700/80 text-gray-300 text-[11px] mt-1.5">
+            <i class="fas fa-paperclip text-[9px]"></i>
+            {{ msg.attachment }}
+          </div>
+          <div class="text-[10px] text-gray-600 mt-1">{{ formatTime(msg.time) }}</div>
+        </div>
+        <div class="flex-shrink-0 pt-2" style="width:20px">
+          <i v-if="msg.status === 'success'" class="fas fa-check-circle text-green-400 text-xs"></i>
+          <i v-else-if="msg.status === 'error'" class="fas fa-times-circle text-red-400 text-xs"></i>
+          <i v-else-if="msg.status === 'pending'" class="fas fa-clock text-amber-400 text-xs"></i>
+          <i v-else-if="msg.status === 'info'" class="fas fa-info-circle text-gray-500 text-xs"></i>
+          <i v-else-if="msg.status === 'streaming'" class="fas fa-wifi text-cyan-400 text-xs dot-pulse"></i>
+          <span v-else class="block w-1.5 h-1.5 rounded-full bg-gray-600 mt-1 mx-auto"></span>
+        </div>
+      </div>
+    </div>
+
+    <!-- 底部输入框 -->
+    <div class="px-4 py-3 border-t border-gray-700/60">
+      <div class="relative">
+        <textarea ref="inputRef"
+                  v-model="inputText"
+                  @keydown="onInputKeydown"
+                  :disabled="isRunning && !clarificationResolver && !isLiveMode"
+                  :placeholder="inputPlaceholder"
+                  rows="3"
+                  class="w-full rounded-xl px-4 py-3 pr-12 text-sm bg-gray-900 border resize-none focus:outline-none focus:ring-1 transition-colors text-gray-200 placeholder-gray-500"
+                  :class="[
+                    clarificationResolver ? 'input-clarification focus:ring-amber-500' : 'border-gray-600 focus:ring-emerald-500',
+                    isRunning && !clarificationResolver && !isLiveMode ? 'opacity-50 cursor-not-allowed' : ''
+                  ]"
+        ></textarea>
+        <button @click="submitInput"
+                :disabled="isRunning && !clarificationResolver && !isLiveMode"
+                class="absolute right-3 bottom-3 w-8 h-8 rounded-lg flex items-center justify-center transition-colors"
+                :class="clarificationResolver ? 'bg-amber-600 hover:bg-amber-500 text-white' : 'bg-emerald-600 hover:bg-emerald-500 text-white'">
+          <i class="fas fa-paper-plane text-xs"></i>
+        </button>
+      </div>
+      <div v-if="clarificationResolver" class="mt-1.5 text-xs text-amber-400 flex items-center gap-1">
+        <i class="fas fa-exclamation-triangle"></i>
+        等待您回复项目经理的问题
+      </div>
+      <div v-if="isLiveMode && liveStreamActive" class="mt-1.5 text-xs text-cyan-400 flex items-center gap-1">
+        <i class="fas fa-satellite-dish dot-pulse"></i>
+        DeerFlow 流式响应中...
+      </div>
+    </div>
+  </div>
+
+  <!-- 设置 Modal -->
+  <div v-if="showSettings"
+       class="fixed inset-0 z-[100] flex items-center justify-center modal-backdrop bg-black/60"
+       @click.self="showSettings = false">
+    <div class="bg-gray-800 rounded-2xl border border-gray-700 w-[520px] max-h-[80vh] overflow-y-auto p-6 modal-enter relative">
+      <button @click="showSettings = false"
+              class="absolute top-4 right-4 w-8 h-8 rounded-full bg-gray-700 hover:bg-gray-600 flex items-center justify-center text-gray-400 transition-colors">
+        <i class="fas fa-times text-sm"></i>
+      </button>
+      <h2 class="text-lg font-bold mb-5 text-gray-100">
+        <i class="fas fa-cog mr-2 text-gray-400"></i>连接设置
+      </h2>
+
+      <!-- 连接配置 -->
+      <div class="space-y-4">
+        <div>
+          <label class="block text-xs text-gray-400 mb-1.5 font-medium">DeerFlow 服务地址</label>
+          <div class="flex gap-2">
+            <input v-model="config.baseUrl" type="text"
+                   class="flex-1 bg-gray-900 border border-gray-600 rounded-lg px-3 py-2 text-sm text-gray-200 focus:outline-none focus:border-cyan-500"
+                   placeholder="http://localhost:2026">
+            <button @click="testConnection"
+                    :disabled="connectionTesting"
+                    class="px-4 py-2 rounded-lg text-sm font-medium transition-all bg-cyan-700 hover:bg-cyan-600 text-white flex-shrink-0">
+              <i class="fas" :class="connectionTesting ? 'fa-spinner fa-spin' : 'fa-plug'"></i>
+              <span class="ml-1.5">{{ connectionTesting ? '测试中' : '测试连接' }}</span>
+            </button>
+          </div>
+          <div v-if="connectionTestResult !== null" class="mt-2 text-xs flex items-center gap-1.5"
+               :class="connectionTestResult ? 'text-green-400' : 'text-red-400'">
+            <i :class="connectionTestResult ? 'fas fa-check-circle' : 'fas fa-times-circle'"></i>
+            {{ connectionTestResult ? '连接成功！DeerFlow 服务正常运行' : '连接失败：无法访问 DeerFlow 服务' }}
+          </div>
+        </div>
+
+        <!-- 模型列表 -->
+        <div>
+          <div class="flex items-center justify-between mb-1.5">
+            <label class="text-xs text-gray-400 font-medium">可用模型</label>
+            <button @click="fetchModels" :disabled="!isLiveMode"
+                    class="text-xs text-cyan-400 hover:text-cyan-300 transition-colors disabled:text-gray-600 disabled:cursor-not-allowed">
+              <i class="fas fa-sync-alt mr-1"></i>刷新
+            </button>
+          </div>
+          <div v-if="availableModels.length > 0" class="bg-gray-900 rounded-lg border border-gray-700 overflow-hidden">
+            <div v-for="m in availableModels" :key="m.name"
+                 class="flex items-center justify-between px-3 py-2 border-b border-gray-700/50 last:border-0"
+                 :class="selectedModel === m.name ? 'bg-cyan-900/20' : ''">
+              <div>
+                <span class="text-sm text-gray-200">{{ m.display_name || m.name }}</span>
+                <span class="ml-2 text-[10px] text-gray-500">{{ m.name }}</span>
+              </div>
+              <i v-if="selectedModel === m.name" class="fas fa-check text-cyan-400 text-xs"></i>
+            </div>
+          </div>
+          <div v-else class="text-xs text-gray-500 py-3 text-center">
+            {{ isLiveMode ? '点击刷新获取模型列表' : '切换到 Live 模式后可获取模型' }}
+          </div>
+        </div>
+
+        <!-- 线程管理 -->
+        <div>
+          <label class="block text-xs text-gray-400 mb-1.5 font-medium">线程管理</label>
+          <div class="flex items-center gap-2">
+            <input :value="config.threadId" readonly
+                   class="flex-1 bg-gray-900 border border-gray-700 rounded-lg px-3 py-2 text-sm text-gray-500 font-mono text-[11px]">
+            <button @click="createNewThread"
+                    class="px-3 py-2 rounded-lg text-xs font-medium bg-gray-700 hover:bg-gray-600 text-gray-300 transition-colors flex-shrink-0">
+              <i class="fas fa-plus mr-1"></i>新建
+            </button>
+            <button @click="deleteThread"
+                    :disabled="!config.threadId"
+                    class="px-3 py-2 rounded-lg text-xs font-medium bg-gray-700 hover:bg-gray-600 text-gray-300 transition-colors disabled:opacity-40 flex-shrink-0">
+              <i class="fas fa-trash mr-1"></i>清除
+            </button>
+          </div>
+        </div>
+
+        <div class="pt-3 border-t border-gray-700/50">
+          <button @click="saveConfig"
+                  class="w-full py-2.5 rounded-lg text-sm font-medium bg-emerald-600 hover:bg-emerald-500 text-white transition-colors">
+            <i class="fas fa-save mr-1.5"></i>保存配置
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 说明 Modal -->
+  <div v-if="showModal"
+       class="fixed inset-0 z-[100] flex items-center justify-center modal-backdrop bg-black/60"
+       @click.self="showModal = false">
+    <div class="bg-gray-800 rounded-2xl border border-gray-700 w-[680px] max-h-[80vh] overflow-y-auto p-6 modal-enter relative">
+      <button @click="showModal = false"
+              class="absolute top-4 right-4 w-8 h-8 rounded-full bg-gray-700 hover:bg-gray-600 flex items-center justify-center text-gray-400 transition-colors">
+        <i class="fas fa-times text-sm"></i>
+      </button>
+      <h2 class="text-lg font-bold mb-5 text-gray-100">
+        <i class="fas fa-book-open mr-2 text-emerald-400"></i>工作流说明
+      </h2>
+
+      <!-- 模式说明 -->
+      <div class="mb-5 p-4 rounded-xl bg-gray-900/60 border border-gray-700/50">
+        <h3 class="font-semibold text-sm text-gray-200 mb-2"><i class="fas fa-exchange-alt mr-1.5 text-cyan-400"></i>双模式运行</h3>
+        <div class="grid grid-cols-2 gap-3">
+          <div class="p-3 rounded-lg bg-gray-800/60 border border-gray-700/30">
+            <div class="text-xs font-bold text-emerald-400 mb-1">Mock 模式</div>
+            <p class="text-[11px] text-gray-400 leading-relaxed">本地模拟引擎，预设三种场景（简单/一般/复杂），无需后端服务。适合体验演示。</p>
+          </div>
+          <div class="p-3 rounded-lg bg-gray-800/60 border border-gray-700/30">
+            <div class="text-xs font-bold text-cyan-400 mb-1">Live 模式</div>
+            <p class="text-[11px] text-gray-400 leading-relaxed">对接 DeerFlow 后端（<a href="https://github.com/bytedance/deer-flow" target="_blank" class="text-cyan-400 underline">github</a>），通过 SSE 流式协议驱动真实 Agent 协作。</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid grid-cols-2 gap-4">
+        <div class="bg-gray-900/60 rounded-xl p-4 border border-gray-700/50">
+          <div class="flex items-center gap-2 mb-2">
+            <div class="w-8 h-8 rounded-lg bg-pink-500 flex items-center justify-center">
+              <i class="fas fa-comments text-white text-xs"></i>
+            </div>
+            <h3 class="font-semibold text-sm text-pink-300">需求澄清</h3>
+          </div>
+          <p class="text-xs text-gray-400 leading-relaxed">
+            用户提交需求后，项目经理 Agent 将根据场景复杂度进行 1~3 轮需求澄清。每轮需等待用户回复后继续。澄清完成后生成《需求规格说明书》。
+          </p>
+        </div>
+        <div class="bg-gray-900/60 rounded-xl p-4 border border-gray-700/50">
+          <div class="flex items-center gap-2 mb-2">
+            <div class="w-8 h-8 rounded-lg bg-blue-500 flex items-center justify-center">
+              <i class="fas fa-code text-white text-xs"></i>
+            </div>
+            <h3 class="font-semibold text-sm text-blue-300">开发构建</h3>
+          </div>
+          <p class="text-xs text-gray-400 leading-relaxed">
+            开发 Agent 进行代码开发。一般/复杂场景会遇到 Docker 端口冲突阻塞，需由开发管理员手动介入解除。
+          </p>
+        </div>
+        <div class="bg-gray-900/60 rounded-xl p-4 border border-gray-700/50">
+          <div class="flex items-center gap-2 mb-2">
+            <div class="w-8 h-8 rounded-lg bg-violet-500 flex items-center justify-center">
+              <i class="fas fa-bug text-white text-xs"></i>
+            </div>
+            <h3 class="font-semibold text-sm text-violet-300">代码审查 → PM 审核</h3>
+          </div>
+          <p class="text-xs text-gray-400 leading-relaxed">
+            测试 Agent 进行 Code Review 和自动化测试，可能多轮退回开发修复。通过后向 PM 提交审查报告，PM 审核批准。
+          </p>
+        </div>
+        <div class="bg-gray-900/60 rounded-xl p-4 border border-gray-700/50">
+          <div class="flex items-center gap-2 mb-2">
+            <div class="w-8 h-8 rounded-lg bg-amber-500 flex items-center justify-center">
+              <i class="fas fa-server text-white text-xs"></i>
+            </div>
+            <h3 class="font-semibold text-sm text-amber-300">部署交付验收</h3>
+          </div>
+          <p class="text-xs text-gray-400 leading-relaxed">
+            运维 Agent 执行 CI/CD 部署，复杂场景遇到防火墙阻塞需管理员介入。部署完成后 PM 归档总结，用户最终验收。
+          </p>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+const { createApp, ref, reactive, computed, onMounted, onUnmounted, nextTick, watch } = Vue;
+
+const NODE_W = 220;
+const NODE_H = 60;
+
+function delay(ms) {
+  return new Promise(r => setTimeout(r, ms));
+}
+
+function generateThreadId() {
+  return 'thread-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
+}
+
+const CLARIFICATION_QUESTIONS = [
+  '请详细描述您需要的核心功能模块，包括主要功能点和用户交互流程？',
+  '请说明系统的权限管理需求和关键业务规则，例如角色权限划分、数据访问控制等？',
+  '是否需要对接第三方服务？如果有，请说明具体的服务类型和对接方式？'
+];
+
+// =============================
+// DeerFlow API Client
+// =============================
+class DeerFlowClient {
+  constructor(baseUrl) {
+    this.baseUrl = baseUrl.replace(/\/+$/, '');
+  }
+
+  async healthCheck() {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 5000);
+    try {
+      const res = await fetch(this.baseUrl + '/health', { signal: controller.signal });
+      clearTimeout(timeoutId);
+      return res.ok;
+    } catch {
+      clearTimeout(timeoutId);
+      return false;
+    }
+  }
+
+  async listModels() {
+    try {
+      const res = await fetch(this.baseUrl + '/api/models');
+      if (!res.ok) return [];
+      const data = await res.json();
+      return data.models || data || [];
+    } catch {
+      return [];
+    }
+  }
+
+  async createThread() {
+    try {
+      const res = await fetch(this.baseUrl + '/api/threads', { method: 'POST' });
+      if (!res.ok) return null;
+      const data = await res.json();
+      return data.thread_id || data.id || null;
+    } catch {
+      return null;
+    }
+  }
+
+  async deleteThread(threadId) {
+    try {
+      await fetch(this.baseUrl + '/api/threads/' + encodeURIComponent(threadId), { method: 'DELETE' });
+    } catch { /* ignore */ }
+  }
+
+  async *streamChat(message, threadId, modelName, context = {}) {
+    const body = {
+      message: message,
+      thread_id: threadId,
+      config: {
+        configurable: {}
+      },
+      context: {
+        thinking_enabled: true,
+        is_plan_mode: false,
+        subagent_enabled: true,
+        ...context
+      }
+    };
+    if (modelName) {
+      body.config.configurable.model_name = modelName;
+    }
+
+    const res = await fetch(this.baseUrl + '/api/chat/stream', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+
+    if (!res.ok) {
+      throw new Error('DeerFlow API error: ' + res.status);
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split('\n');
+      buffer = lines.pop() || '';
+
+      let eventType = null;
+      let dataLines = [];
+
+      for (const line of lines) {
+        if (line.startsWith('event:')) {
+          eventType = line.slice(6).trim();
+        } else if (line.startsWith('data:')) {
+          dataLines.push(line.slice(5).trim());
+        } else if (line === '' && eventType && dataLines.length > 0) {
+          const rawData = dataLines.join('\n');
+          try {
+            const data = JSON.parse(rawData);
+            yield { event: eventType, data };
+          } catch {
+            yield { event: eventType, data: rawData };
+          }
+          eventType = null;
+          dataLines = [];
+        }
+      }
+    }
+  }
+}
+
+// =============================
+// Agent name mapping for SSE events
+// =============================
+const AGENT_NAME_MAP = {
+  'user': 'user',
+  'pm': 'pm', 'project_manager': 'pm', 'lead_agent': 'pm', 'planner': 'pm',
+  'dev': 'dev', 'developer': 'dev', 'coder': 'dev', 'programmer': 'dev', 'coding': 'dev',
+  'dev_admin': 'dev_admin',
+  'test': 'test', 'tester': 'test', 'reviewer': 'test', 'qa': 'test', 'code_review': 'test',
+  'ops': 'ops', 'deployer': 'ops', 'devops': 'ops', 'operator': 'ops',
+  'ops_admin': 'ops_admin',
+  'researcher': 'pm', 'writer': 'pm'
+};
+
+function resolveAgentName(raw) {
+  if (!raw) return 'system';
+  const lower = raw.toLowerCase().replace(/[\s-]/g, '_');
+  return AGENT_NAME_MAP[lower] || 'system';
+}
+
+// =============================
+// Vue App
+// =============================
+createApp({
+  setup() {
+    // --- State ---
+    const isLiveMode = ref(false);
+    const scenario = ref('simple');
+    const isRunning = ref(false);
+    const showModal = ref(false);
+    const showSettings = ref(false);
+    const inputText = ref('');
+    const activeNodeId = ref(null);
+    const clarificationResolver = ref(null);
+    const devBlockResolver = ref(null);
+    const opsBlockResolver = ref(null);
+    const logListRef = ref(null);
+    const inputRef = ref(null);
+    const liveStreamActive = ref(false);
+
+    // DeerFlow config
+    const config = reactive({
+      baseUrl: 'http://localhost:2026',
+      threadId: generateThreadId()
+    });
+    const connectionStatus = ref('unknown'); // unknown | checking | connected | disconnected
+    const connectionTesting = ref(false);
+    const connectionTestResult = ref(null);
+    const availableModels = reactive([]);
+    const selectedModel = ref('');
+
+    let msgIdCounter = 0;
+    let deerflowClient = new DeerFlowClient(config.baseUrl);
+    let healthCheckTimer = null;
+
+    // Load saved config
+    try {
+      const saved = JSON.parse(localStorage.getItem('deerflow_config') || '{}');
+      if (saved.baseUrl) config.baseUrl = saved.baseUrl;
+      if (saved.threadId) config.threadId = saved.threadId;
+      deerflowClient = new DeerFlowClient(config.baseUrl);
+    } catch { /* ignore */ }
+    try {
+      const savedMode = localStorage.getItem('workflow_mode');
+      if (savedMode === 'live') isLiveMode.value = true;
+    } catch { /* ignore */ }
+    try {
+      const savedModel = localStorage.getItem('deerflow_model');
+      if (savedModel) selectedModel.value = savedModel;
+    } catch { /* ignore */ }
+
+    const defaultPositions = {
+      user:      { x: 80, y: 230 },
+      pm:        { x: 320, y: 230 },
+      dev:       { x: 580, y: 80 },
+      dev_admin: { x: 830, y: 80 },
+      test:      { x: 580, y: 380 },
+      ops:       { x: 380, y: 480 },
+      ops_admin: { x: 630, y: 540 }
+    };
+
+    const nodes = reactive([
+      { id: 'user',      name: '用户 Agent',       icon: 'fa-user',       color: 'emerald', model: '',                 x: 80,  y: 230, status: 'idle' },
+      { id: 'pm',        name: '项目经理 Agent',    icon: 'fa-user-tie',   color: 'pink',    model: 'gpt-4o',           x: 320, y: 230, status: 'idle' },
+      { id: 'dev',       name: '开发 Agent',        icon: 'fa-code',       color: 'blue',    model: 'gemini-2.0-flash', x: 580, y: 80,  status: 'idle' },
+      { id: 'dev_admin', name: '开发管理员 Agent',  icon: 'fa-tools',      color: 'blue',    model: '',                 x: 830, y: 80,  status: 'idle' },
+      { id: 'test',      name: '测试 Agent',        icon: 'fa-bug',        color: 'violet',  model: 'claude-3-7-sonnet',x: 580, y: 380, status: 'idle' },
+      { id: 'ops',       name: '运维 Agent',        icon: 'fa-server',     color: 'amber',   model: 'gpt-4o-mini',      x: 380, y: 480, status: 'idle' },
+      { id: 'ops_admin', name: '运维管理员 Agent',  icon: 'fa-shield-alt', color: 'amber',   model: '',                 x: 630, y: 540, status: 'idle' }
+    ]);
+
+    const edges = reactive([
+      { id: 'e_user_pm',   from: 'user',  to: 'pm',        status: 'idle' },
+      { id: 'e_pm_dev',    from: 'pm',    to: 'dev',       status: 'idle' },
+      { id: 'e_dev_admin', from: 'dev',   to: 'dev_admin', status: 'idle' },
+      { id: 'e_dev_test',  from: 'dev',   to: 'test',      status: 'idle' },
+      { id: 'e_test_pm',   from: 'test',  to: 'pm',        status: 'idle' },
+      { id: 'e_pm_ops',    from: 'pm',    to: 'ops',       status: 'idle' },
+      { id: 'e_ops_admin', from: 'ops',   to: 'ops_admin', status: 'idle' },
+      { id: 'e_ops_pm',    from: 'ops',   to: 'pm',        status: 'idle' }
+    ]);
+
+    const messages = reactive([]);
+
+    // --- Helpers ---
+    function findNode(id) { return nodes.find(n => n.id === id); }
+    function findEdge(id) { return edges.find(e => e.id === id); }
+
+    function setNodeStatus(id, status) {
+      const node = findNode(id);
+      if (node) node.status = status;
+    }
+    function setEdgeStatus(id, status) {
+      const edge = findEdge(id);
+      if (edge) edge.status = status;
+    }
+
+    function addMessage(agent, text, status = null, attachment = null, streaming = false) {
+      const msg = {
+        id: ++msgIdCounter,
+        agent,
+        text,
+        status,
+        attachment,
+        streaming,
+        time: new Date()
+      };
+      messages.push(msg);
+      scrollToBottom();
+      return msg;
+    }
+
+    function scrollToBottom() {
+      nextTick(() => {
+        if (logListRef.value) {
+          logListRef.value.scrollTop = logListRef.value.scrollHeight;
+        }
+      });
+    }
+
+    function formatTime(date) {
+      return date.toTimeString().slice(0, 8);
+    }
+
+    function scenarioClarificationRounds() {
+      return scenario.value === 'simple' ? 1 : scenario.value === 'normal' ? 2 : 3;
+    }
+    function hasDevBlock() { return scenario.value !== 'simple'; }
+    function hasOpsBlock() { return scenario.value === 'complex'; }
+
+    // --- Connection status ---
+    const connectionDotClass = computed(() => {
+      if (!isLiveMode.value) return 'bg-gray-500';
+      const map = { connected: 'bg-green-400', disconnected: 'bg-red-400', checking: 'bg-amber-400 dot-pulse', unknown: 'bg-gray-500' };
+      return map[connectionStatus.value] || 'bg-gray-500';
+    });
+    const connectionTextClass = computed(() => {
+      if (!isLiveMode.value) return 'text-gray-500';
+      const map = { connected: 'text-green-400', disconnected: 'text-red-400', checking: 'text-amber-400', unknown: 'text-gray-500' };
+      return map[connectionStatus.value] || 'text-gray-500';
+    });
+    const connectionLabel = computed(() => {
+      if (!isLiveMode.value) return 'Mock 模式';
+      const map = { connected: '已连接', disconnected: '未连接', checking: '检测中...', unknown: '未知' };
+      return map[connectionStatus.value] || '—';
+    });
+
+    async function checkHealth() {
+      if (!isLiveMode.value) return;
+      connectionStatus.value = 'checking';
+      const ok = await deerflowClient.healthCheck();
+      connectionStatus.value = ok ? 'connected' : 'disconnected';
+    }
+
+    function startHealthCheck() {
+      stopHealthCheck();
+      checkHealth();
+      healthCheckTimer = setInterval(checkHealth, 30000);
+    }
+
+    function stopHealthCheck() {
+      if (healthCheckTimer) {
+        clearInterval(healthCheckTimer);
+        healthCheckTimer = null;
+      }
+    }
+
+    // --- Log panel helpers ---
+    const filteredMessages = computed(() => {
+      if (!activeNodeId.value) return messages;
+      return messages.filter(m => m.agent === activeNodeId.value || m.agent === 'system' || m.agent === 'user');
+    });
+
+    const nodeMap = {
+      user: { name: '用户', icon: 'fa-user', color: 'emerald' },
+      pm: { name: '项目经理', icon: 'fa-user-tie', color: 'pink' },
+      dev: { name: '开发', icon: 'fa-code', color: 'blue' },
+      dev_admin: { name: '开发管理员', icon: 'fa-tools', color: 'blue' },
+      test: { name: '测试', icon: 'fa-bug', color: 'violet' },
+      ops: { name: '运维', icon: 'fa-server', color: 'amber' },
+      ops_admin: { name: '运维管理员', icon: 'fa-shield-alt', color: 'amber' },
+      system: { name: '系统', icon: 'fa-cog', color: 'gray' }
+    };
+
+    function logAvatarBg(agent) {
+      const info = nodeMap[agent];
+      if (!info) return 'bg-gray-600';
+      const map = { emerald:'bg-emerald-500', pink:'bg-pink-500', blue:'bg-blue-500', violet:'bg-violet-500', amber:'bg-amber-500', gray:'bg-gray-600' };
+      return map[info.color] || 'bg-gray-600';
+    }
+    function logAvatarIcon(agent) { return nodeMap[agent]?.icon || 'fa-circle'; }
+    function logAgentName(agent) { return nodeMap[agent]?.name || agent; }
+
+    function statusBadgeClass(status) {
+      if (status === 'completed') return 'bg-green-500 text-white';
+      if (status === 'active') return 'bg-amber-500 text-white';
+      if (status === 'blocked') return 'bg-red-500 text-white';
+      return 'bg-gray-600 text-gray-300';
+    }
+
+    function showBlockButton(nodeId) {
+      if (nodeId === 'dev_admin') return findNode('dev')?.status === 'blocked';
+      if (nodeId === 'ops_admin') return findNode('ops')?.status === 'blocked';
+      return false;
+    }
+
+    // --- Edge rendering ---
+    function edgeStroke(edge) {
+      if (edge.status === 'active') return '#10b981';
+      if (edge.status === 'completed') return '#9ca3af';
+      return '#374151';
+    }
+
+    function getEdgePath(edge) {
+      const fromNode = findNode(edge.from);
+      const toNode = findNode(edge.to);
+      if (!fromNode || !toNode) return '';
+
+      const fcx = fromNode.x + NODE_W / 2;
+      const fcy = fromNode.y + NODE_H / 2;
+      const tcx = toNode.x + NODE_W / 2;
+      const tcy = toNode.y + NODE_H / 2;
+      const dx = tcx - fcx;
+      const dy = tcy - fcy;
+
+      let sx, sy, ex, ey;
+      if (Math.abs(dx) >= Math.abs(dy)) {
+        if (dx > 0) { sx = fromNode.x + NODE_W; sy = fcy; ex = toNode.x; ey = tcy; }
+        else { sx = fromNode.x; sy = fcy; ex = toNode.x + NODE_W; ey = tcy; }
+        const cx = (sx + ex) / 2;
+        return `M ${sx} ${sy} C ${cx} ${sy}, ${cx} ${ey}, ${ex} ${ey}`;
+      } else {
+        if (dy > 0) { sx = fcx; sy = fromNode.y + NODE_H; ex = tcx; ey = toNode.y; }
+        else { sx = fcx; sy = fromNode.y; ex = tcx; ey = toNode.y + NODE_H; }
+        const cy = (sy + ey) / 2;
+        return `M ${sx} ${sy} C ${sx} ${cy}, ${ex} ${cy}, ${ex} ${ey}`;
+      }
+    }
+
+    // --- Input ---
+    const inputPlaceholder = computed(() => {
+      if (clarificationResolver.value) return '请回复项目经理的问题以继续澄清';
+      if (isLiveMode.value) return '输入消息发送给 DeerFlow（Enter 发送，Shift+Enter 换行）';
+      if (isRunning.value) return '工作流运行中...';
+      return '输入需求描述，按 Enter 发送启动工作流（Shift+Enter 换行）';
+    });
+
+    function onInputKeydown(e) {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        submitInput();
+      }
+    }
+
+    function submitInput() {
+      const text = inputText.value.trim();
+      if (!text) return;
+
+      if (clarificationResolver.value) {
+        const resolve = clarificationResolver.value;
+        clarificationResolver.value = null;
+        addMessage('user', text, 'success');
+        inputText.value = '';
+        resolve(text);
+      } else if (isLiveMode.value) {
+        inputText.value = '';
+        if (!isRunning.value) {
+          startLiveWorkflow(text);
+        } else {
+          sendLiveMessage(text);
+        }
+      } else if (!isRunning.value) {
+        inputText.value = '';
+        startMockWorkflow(text);
+      }
+    }
+
+    function onRunClick() {
+      if (isRunning.value) return;
+      const text = inputText.value.trim() || '请开发一个用户管理系统，支持用户注册、登录、权限管理和数据导出功能';
+      inputText.value = '';
+      if (isLiveMode.value) {
+        startLiveWorkflow(text);
+      } else {
+        startMockWorkflow(text);
+      }
+    }
+
+    function waitForUserInput() {
+      return new Promise(resolve => {
+        clarificationResolver.value = resolve;
+        nextTick(() => { if (inputRef.value) inputRef.value.focus(); });
+      });
+    }
+    function waitForDevBlock() {
+      return new Promise(resolve => { devBlockResolver.value = resolve; });
+    }
+    function waitForOpsBlock() {
+      return new Promise(resolve => { opsBlockResolver.value = resolve; });
+    }
+
+    function resolveBlock(adminId) {
+      if (adminId === 'dev_admin' && devBlockResolver.value) {
+        devBlockResolver.value(); devBlockResolver.value = null;
+      } else if (adminId === 'ops_admin' && opsBlockResolver.value) {
+        opsBlockResolver.value(); opsBlockResolver.value = null;
+      }
+    }
+
+    function toggleNodeFilter(nodeId) {
+      activeNodeId.value = activeNodeId.value === nodeId ? null : nodeId;
+    }
+
+    // --- Mode ---
+    function toggleMode() {
+      isLiveMode.value = !isLiveMode.value;
+      localStorage.setItem('workflow_mode', isLiveMode.value ? 'live' : 'mock');
+      if (isLiveMode.value) {
+        startHealthCheck();
+        fetchModels();
+      } else {
+        stopHealthCheck();
+        connectionStatus.value = 'unknown';
+      }
+      resetWorkflow();
+    }
+
+    // --- Settings ---
+    async function testConnection() {
+      connectionTesting.value = true;
+      connectionTestResult.value = null;
+      deerflowClient = new DeerFlowClient(config.baseUrl);
+      const ok = await deerflowClient.healthCheck();
+      connectionTestResult.value = ok;
+      connectionTesting.value = false;
+      if (ok) {
+        connectionStatus.value = 'connected';
+        fetchModels();
+      } else {
+        connectionStatus.value = 'disconnected';
+      }
+    }
+
+    async function fetchModels() {
+      const models = await deerflowClient.listModels();
+      availableModels.splice(0, availableModels.length, ...models);
+      if (models.length > 0 && !selectedModel.value) {
+        selectedModel.value = models[0].name;
+      }
+    }
+
+    function createNewThread() {
+      config.threadId = generateThreadId();
+      saveConfig();
+    }
+
+    async function deleteThread() {
+      if (config.threadId) {
+        await deerflowClient.deleteThread(config.threadId);
+        config.threadId = generateThreadId();
+        saveConfig();
+      }
+    }
+
+    function saveConfig() {
+      localStorage.setItem('deerflow_config', JSON.stringify({ baseUrl: config.baseUrl, threadId: config.threadId }));
+      localStorage.setItem('deerflow_model', selectedModel.value);
+      deerflowClient = new DeerFlowClient(config.baseUrl);
+      if (isLiveMode.value) startHealthCheck();
+    }
+
+    // --- Drag & Pan ---
+    const dragState = reactive({ nodeId: null, startX: 0, startY: 0, nodeStartX: 0, nodeStartY: 0, moved: false });
+    const panState = reactive({ isPanning: false, startX: 0, startY: 0, nodeSnapshots: [] });
+
+    function onNodeMouseDown(e, node) {
+      dragState.nodeId = node.id;
+      dragState.startX = e.clientX; dragState.startY = e.clientY;
+      dragState.nodeStartX = node.x; dragState.nodeStartY = node.y;
+      dragState.moved = false;
+    }
+    function onCanvasMouseDown(e) {
+      panState.isPanning = true;
+      panState.startX = e.clientX; panState.startY = e.clientY;
+      panState.nodeSnapshots = nodes.map(n => ({ x: n.x, y: n.y }));
+    }
+    function onMouseMove(e) {
+      if (dragState.nodeId) {
+        const dx = e.clientX - dragState.startX, dy = e.clientY - dragState.startY;
+        if (!dragState.moved && (Math.abs(dx) > 3 || Math.abs(dy) > 3)) dragState.moved = true;
+        if (dragState.moved) {
+          const node = findNode(dragState.nodeId);
+          if (node) { node.x = dragState.nodeStartX + dx; node.y = dragState.nodeStartY + dy; }
+        }
+      } else if (panState.isPanning) {
+        const dx = e.clientX - panState.startX, dy = e.clientY - panState.startY;
+        nodes.forEach((node, i) => { node.x = panState.nodeSnapshots[i].x + dx; node.y = panState.nodeSnapshots[i].y + dy; });
+      }
+    }
+    function onMouseUp() {
+      if (dragState.nodeId && !dragState.moved) toggleNodeFilter(dragState.nodeId);
+      dragState.nodeId = null; dragState.moved = false; panState.isPanning = false;
+    }
+
+    // --- Reset ---
+    function resetWorkflow() {
+      isRunning.value = false;
+      clarificationResolver.value = null;
+      devBlockResolver.value = null;
+      opsBlockResolver.value = null;
+      activeNodeId.value = null;
+      liveStreamActive.value = false;
+      nodes.forEach(n => { const dp = defaultPositions[n.id]; n.x = dp.x; n.y = dp.y; n.status = 'idle'; });
+      edges.forEach(e => e.status = 'idle');
+      messages.splice(0, messages.length);
+      msgIdCounter = 0;
+    }
+
+    // ==========================================
+    // Live Engine (DeerFlow SSE)
+    // ==========================================
+    let currentStreamMsg = null;
+    let lastActiveAgent = null;
+
+    // Edge lookup for quick activation
+    const edgeLookup = {
+      'user→pm': 'e_user_pm', 'pm→dev': 'e_pm_dev', 'dev→dev_admin': 'e_dev_admin',
+      'dev→test': 'e_dev_test', 'test→pm': 'e_test_pm', 'pm→ops': 'e_pm_ops',
+      'ops→ops_admin': 'e_ops_admin', 'ops→pm': 'e_ops_pm'
+    };
+
+    function activateAgentNode(agentId) {
+      if (agentId === lastActiveAgent) return;
+      // Complete the last active agent (but not user)
+      if (lastActiveAgent && lastActiveAgent !== 'user') {
+        const prevNode = findNode(lastActiveAgent);
+        if (prevNode && prevNode.status === 'active') {
+          prevNode.status = 'completed';
+        }
+      }
+      // Activate the edge from last to current
+      if (lastActiveAgent && agentId) {
+        const key = lastActiveAgent + '→' + agentId;
+        const edgeId = edgeLookup[key];
+        if (edgeId) {
+          setEdgeStatus(edgeId, 'active');
+          // Complete the previous edge after a tick
+          setTimeout(() => setEdgeStatus(edgeId, 'completed'), 2000);
+        }
+      }
+      setNodeStatus(agentId, 'active');
+      lastActiveAgent = agentId;
+    }
+
+    async function startLiveWorkflow(text) {
+      if (connectionStatus.value !== 'connected') {
+        addMessage('system', '⚠️ DeerFlow 未连接，请先在设置中配置并测试连接，或切换到 Mock 模式。', 'error');
+        return;
+      }
+
+      isRunning.value = true;
+      liveStreamActive.value = true;
+      lastActiveAgent = null;
+      currentStreamMsg = null;
+
+      addMessage('system', '━━━ DeerFlow Live 模式 ━━━', null);
+      addMessage('user', text, 'success');
+      setNodeStatus('user', 'active');
+      await delay(300);
+      setNodeStatus('user', 'completed');
+      setEdgeStatus('e_user_pm', 'active');
+
+      try {
+        const stream = deerflowClient.streamChat(text, config.threadId, selectedModel.value);
+        for await (const evt of stream) {
+          handleSSEEvent(evt);
+        }
+      } catch (err) {
+        addMessage('system', '❌ 流式通信错误: ' + (err.message || '连接中断'), 'error');
+        // Attempt reconnect (up to 3 times)
+        let reconnected = false;
+        for (let i = 1; i <= 3; i++) {
+          addMessage('system', `🔄 尝试重连 (${i}/3)...`, 'info');
+          await delay(2000 * i);
+          const ok = await deerflowClient.healthCheck();
+          if (ok) {
+            addMessage('system', '✅ 重连成功', 'success');
+            reconnected = true;
+            break;
+          }
+        }
+        if (!reconnected) {
+          addMessage('system', '⚠️ 重连失败。可切换到 Mock 模式继续演示。', 'error');
+        }
+      } finally {
+        // Finalize streaming message
+        if (currentStreamMsg) {
+          currentStreamMsg.streaming = false;
+          if (currentStreamMsg.status === 'streaming') {
+            currentStreamMsg.status = 'success';
+          }
+          currentStreamMsg = null;
+        }
+        liveStreamActive.value = false;
+        isRunning.value = false;
+
+        // Complete remaining active nodes
+        nodes.forEach(n => {
+          if (n.status === 'active') n.status = 'completed';
+        });
+        edges.forEach(e => {
+          if (e.status === 'active') e.status = 'completed';
+        });
+        addMessage('system', '━━━ 流式响应结束 ━━━', null);
+      }
+    }
+
+    async function sendLiveMessage(text) {
+      addMessage('user', text, 'success');
+      liveStreamActive.value = true;
+      currentStreamMsg = null;
+
+      try {
+        const stream = deerflowClient.streamChat(text, config.threadId, selectedModel.value);
+        for await (const evt of stream) {
+          handleSSEEvent(evt);
+        }
+      } catch (err) {
+        addMessage('system', '❌ 通信错误: ' + (err.message || '连接中断'), 'error');
+      } finally {
+        if (currentStreamMsg) {
+          currentStreamMsg.streaming = false;
+          if (currentStreamMsg.status === 'streaming') currentStreamMsg.status = 'success';
+          currentStreamMsg = null;
+        }
+        liveStreamActive.value = false;
+      }
+    }
+
+    function handleSSEEvent(evt) {
+      const { event, data } = evt;
+
+      if (event === 'messages-tuple' || event === 'messages/partial') {
+        // AI message content
+        const content = typeof data === 'string' ? data :
+                       (data.content || data.text || (data.data && data.data.content) || '');
+        const agentRaw = data.agent_name || data.name || data.sender || '';
+        const agentId = resolveAgentName(agentRaw);
+
+        if (content) {
+          if (agentId !== 'system') activateAgentNode(agentId);
+
+          if (currentStreamMsg && currentStreamMsg.agent === agentId && currentStreamMsg.streaming) {
+            // Append to existing streaming message
+            currentStreamMsg.text += content;
+            scrollToBottom();
+          } else {
+            // Finalize previous streaming message
+            if (currentStreamMsg) {
+              currentStreamMsg.streaming = false;
+              if (currentStreamMsg.status === 'streaming') currentStreamMsg.status = 'success';
+            }
+            // Start new streaming message
+            currentStreamMsg = addMessage(agentId, content, 'streaming', null, true);
+          }
+        }
+      } else if (event === 'values') {
+        // Node state update
+        if (data && data.agent_name) {
+          const agentId = resolveAgentName(data.agent_name);
+          if (agentId !== 'system') {
+            const status = data.status || 'active';
+            activateAgentNode(agentId);
+          }
+        }
+      } else if (event === 'end') {
+        // Stream complete
+        if (currentStreamMsg) {
+          currentStreamMsg.streaming = false;
+          if (currentStreamMsg.status === 'streaming') currentStreamMsg.status = 'success';
+          currentStreamMsg = null;
+        }
+      }
+    }
+
+    // ==========================================
+    // Mock Engine (Original)
+    // ==========================================
+    async function startMockWorkflow(requirementText) {
+      isRunning.value = true;
+
+      // Phase 1
+      addMessage('system', '━━━ 阶段 1：需求输入 ━━━', null);
+      setNodeStatus('user', 'active');
+      addMessage('user', requirementText, 'success');
+      await delay(800);
+      setNodeStatus('user', 'completed');
+      setEdgeStatus('e_user_pm', 'active');
+      await delay(500);
+
+      // Phase 2
+      addMessage('system', '━━━ 阶段 2：需求澄清 ━━━', null);
+      setNodeStatus('pm', 'active');
+      addMessage('pm', '收到需求，正在分析...', 'info');
+      await delay(1200);
+
+      const rounds = scenarioClarificationRounds();
+      for (let i = 0; i < rounds; i++) {
+        addMessage('pm', CLARIFICATION_QUESTIONS[i], 'pending');
+        await waitForUserInput();
+        addMessage('pm', '正在理解您的回复...', 'info');
+        await delay(1000);
+      }
+
+      addMessage('pm', '需求澄清完成，已生成《需求规格说明书》', 'success', 'API_Spec_v1.md');
+      await delay(800);
+      setNodeStatus('pm', 'completed');
+      setEdgeStatus('e_user_pm', 'completed');
+
+      // Phase 3
+      addMessage('system', '━━━ 阶段 3：开发构建 ━━━', null);
+      setEdgeStatus('e_pm_dev', 'active');
+      await delay(500);
+      setNodeStatus('dev', 'active');
+      addMessage('dev', '收到任务分配，开始代码开发...', 'info');
+      await delay(1500);
+
+      if (hasDevBlock()) {
+        setNodeStatus('dev', 'blocked');
+        setEdgeStatus('e_dev_admin', 'active');
+        addMessage('dev', 'Docker 端口冲突，开发管线阻塞！请管理员介入解除。', 'error', 'docker-error.log');
+        await waitForDevBlock();
+        setNodeStatus('dev_admin', 'active');
+        addMessage('dev_admin', '正在解除开发管线阻塞...', 'info');
+        await delay(1200);
+        addMessage('dev_admin', '阻塞已成功解除', 'success');
+        setNodeStatus('dev_admin', 'completed');
+        setEdgeStatus('e_dev_admin', 'completed');
+        setNodeStatus('dev', 'active');
+        addMessage('dev', '阻塞已解除，继续开发...', 'info');
+        await delay(1500);
+      } else {
+        await delay(1000);
+      }
+
+      addMessage('dev', '代码开发完成，准备提交代码审查', 'success');
+      setNodeStatus('dev', 'completed');
+      setEdgeStatus('e_pm_dev', 'completed');
+      await delay(500);
+
+      // Phase 4
+      addMessage('system', '━━━ 阶段 4：代码审查 ━━━', null);
+      setEdgeStatus('e_dev_test', 'active');
+      await delay(500);
+      setNodeStatus('test', 'active');
+
+      if (scenario.value === 'simple') {
+        addMessage('test', '正在进行代码审查...', 'info');
+        await delay(2000);
+        addMessage('test', '代码审查通过，所有测试用例执行成功', 'success');
+      } else if (scenario.value === 'normal') {
+        addMessage('test', '正在运行自动化单元测试...', 'info');
+        await delay(1800);
+        addMessage('test', '自动化测试失败：3 个单元测试未通过，退回开发修复', 'error', 'test-report-fail.log');
+        await delay(800);
+        setNodeStatus('dev', 'active');
+        addMessage('dev', '收到测试失败反馈，正在定位并修复问题...', 'info');
+        await delay(2000);
+        addMessage('dev', '问题已修复，重新提交代码', 'success');
+        setNodeStatus('dev', 'completed');
+        await delay(600);
+        addMessage('test', '正在进行回归测试...', 'info');
+        await delay(1800);
+        addMessage('test', '回归测试全部通过', 'success');
+      } else {
+        addMessage('test', '正在进行 Code Review...', 'info');
+        await delay(1800);
+        addMessage('test', 'Code Review 发现安全漏洞（SQL 注入风险），退回开发修复', 'error');
+        await delay(800);
+        setNodeStatus('dev', 'active');
+        addMessage('dev', '收到安全审查反馈，正在修复 SQL 注入漏洞...', 'info');
+        await delay(2000);
+        addMessage('dev', '安全漏洞已修复，重新提交审查', 'success');
+        setNodeStatus('dev', 'completed');
+        await delay(600);
+        addMessage('test', 'Code Review 通过，正在运行集成测试...', 'info');
+        await delay(1800);
+        addMessage('test', '集成测试失败：服务间通信超时，退回开发修复', 'error', 'integration-test-fail.log');
+        await delay(800);
+        setNodeStatus('dev', 'active');
+        addMessage('dev', '收到集成测试反馈，正在修复服务通信问题...', 'info');
+        await delay(2000);
+        addMessage('dev', '集成问题已修复，重新提交', 'success');
+        setNodeStatus('dev', 'completed');
+        await delay(600);
+        addMessage('test', '正在进行最终回归测试...', 'info');
+        await delay(1800);
+        addMessage('test', '所有测试全部通过', 'success');
+      }
+
+      setNodeStatus('test', 'completed');
+      setEdgeStatus('e_dev_test', 'completed');
+      await delay(500);
+
+      setEdgeStatus('e_test_pm', 'active');
+      addMessage('test', '向项目经理提交《代码审查报告》', 'success', 'CodeReview_Report.pdf');
+      await delay(800);
+      setNodeStatus('pm', 'active');
+      addMessage('pm', '正在审核代码审查报告...', 'info');
+      await delay(1500);
+      addMessage('pm', '审核通过，批准进入部署阶段', 'success');
+      setEdgeStatus('e_test_pm', 'completed');
+      await delay(500);
+
+      // Phase 5
+      addMessage('system', '━━━ 阶段 5：部署上线 ━━━', null);
+      setEdgeStatus('e_pm_ops', 'active');
+      setNodeStatus('pm', 'completed');
+      await delay(500);
+      setNodeStatus('ops', 'active');
+      addMessage('ops', '开始执行 CI/CD 自动化部署...', 'info');
+      await delay(1500);
+
+      if (hasOpsBlock()) {
+        setNodeStatus('ops', 'blocked');
+        setEdgeStatus('e_ops_admin', 'active');
+        addMessage('ops', '防火墙权限拦截，部署流程阻塞！请运维管理员介入。', 'error', 'deploy.log');
+        await waitForOpsBlock();
+        setNodeStatus('ops_admin', 'active');
+        addMessage('ops_admin', '正在处理防火墙权限配置...', 'info');
+        await delay(1200);
+        addMessage('ops_admin', '防火墙规则已更新，阻塞解除', 'success');
+        setNodeStatus('ops_admin', 'completed');
+        setEdgeStatus('e_ops_admin', 'completed');
+        setNodeStatus('ops', 'active');
+        addMessage('ops', '阻塞已解除，继续部署...', 'info');
+        await delay(1500);
+      } else {
+        await delay(1000);
+      }
+
+      addMessage('ops', '部署完成，服务已上线运行', 'success');
+      setNodeStatus('ops', 'completed');
+      setEdgeStatus('e_pm_ops', 'completed');
+      await delay(500);
+
+      // Phase 6
+      addMessage('system', '━━━ 阶段 6：总结交付 ━━━', null);
+      setEdgeStatus('e_ops_pm', 'active');
+      addMessage('ops', '向项目经理反馈部署结果', 'success', 'Deploy_Report.pdf');
+      await delay(1000);
+      setEdgeStatus('e_ops_pm', 'completed');
+      setNodeStatus('pm', 'active');
+      addMessage('pm', '正在归档项目，生成经验总结报告...', 'info');
+      await delay(1500);
+      addMessage('pm', '项目归档完成，经验总结已生成', 'success', 'Project_Summary_Report.pdf');
+      setNodeStatus('pm', 'completed');
+      await delay(500);
+
+      // Phase 7
+      addMessage('system', '━━━ 阶段 7：用户验收 ━━━', null);
+      setNodeStatus('user', 'active');
+      addMessage('user', '正在进行最终验收...', 'info');
+      await delay(1200);
+      addMessage('user', '验收通过！项目圆满完成。🎉', 'success');
+      await delay(500);
+      setNodeStatus('user', 'completed');
+
+      addMessage('system', '━━━ 工作流已结束 ━━━', null);
+      isRunning.value = false;
+    }
+
+    // --- Lifecycle ---
+    onMounted(() => {
+      if (isLiveMode.value) {
+        startHealthCheck();
+        fetchModels();
+      }
+    });
+    onUnmounted(() => {
+      stopHealthCheck();
+    });
+
+    return {
+      NODE_W, NODE_H,
+      isLiveMode, scenario, isRunning, showModal, showSettings,
+      inputText, activeNodeId, clarificationResolver, liveStreamActive,
+      config, connectionStatus, connectionTesting, connectionTestResult,
+      availableModels, selectedModel,
+      nodes, edges, messages, filteredMessages,
+      logListRef, inputRef,
+      inputPlaceholder,
+      connectionDotClass, connectionTextClass, connectionLabel,
+      // methods
+      toggleMode, formatTime,
+      logAvatarBg, logAvatarIcon, logAgentName,
+      statusBadgeClass, showBlockButton, resolveBlock,
+      edgeStroke, getEdgePath,
+      onInputKeydown, submitInput, onRunClick,
+      toggleNodeFilter,
+      testConnection, fetchModels, createNewThread, deleteThread, saveConfig,
+      dragState,
+      onNodeMouseDown, onCanvasMouseDown, onMouseMove, onMouseUp,
+      resetWorkflow,
+    };
+  }
+}).mount('#app');
+</script>
+
+</body>
+</html>

@@ -1,0 +1,472 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>多智能体审批工作流组件</title>
+    <!-- 引入 Vue 3 -->
+    <script src="https://unpkg.com/vue@3/dist/vue.global.js"></script>
+    <!-- 引入 Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        /* 需求输入框收缩动画 */
+        .fade-shrink-enter-active, .fade-shrink-leave-active {
+            transition: all 0.5s ease;
+        }
+        .fade-shrink-enter-from, .fade-shrink-leave-to {
+            opacity: 0;
+            transform: scale(0.95);
+        }
+        
+        /* 阻塞状态呼吸灯 */
+        .pulse-red {
+            animation: pulse-red-animation 2s infinite;
+        }
+        @keyframes pulse-red-animation {
+            0% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.7); }
+            70% { box-shadow: 0 0 0 10px rgba(239, 68, 68, 0); }
+            100% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0); }
+        }
+
+        /* 隐藏滚动条 */
+        ::-webkit-scrollbar {
+            width: 6px;
+        }
+        ::-webkit-scrollbar-thumb {
+            background-color: #cbd5e1;
+            border-radius: 4px;
+        }
+    </style>
+</head>
+<body class="bg-gray-50 text-gray-800">
+    <div id="app" class="h-screen flex flex-col font-sans">
+        
+        <!-- 头部栏 -->
+        <header class="bg-white shadow p-4 flex justify-between items-center z-10 flex-shrink-0">
+            <h1 class="text-xl font-bold text-indigo-600 flex items-center gap-2">
+                <span>🤖</span> 多智能体审批工作流 (Mock版本)
+            </h1>
+            <div class="flex items-center gap-6">
+                <span v-if="hasBlock" class="text-red-500 font-bold animate-pulse flex items-center gap-1">
+                    <span>⚠️</span> 检测到流程阻塞，请管理员介入！
+                </span>
+                <div class="flex items-center gap-2 text-sm">
+                    <label for="scenario" class="font-bold text-gray-600">选择场景:</label>
+                    <select id="scenario" v-model="currentScenario" @change="resetProcess" class="border rounded p-1.5 focus:outline-none focus:ring-2 focus:ring-indigo-500 shadow-sm">
+                        <option value="simple">简单场景</option>
+                        <option value="normal">一般场景</option>
+                        <option value="complex">复杂场景</option>
+                    </select>
+                </div>
+            </div>
+        </header>
+
+        <div class="flex-1 flex overflow-hidden">
+            <!-- 左侧区域：流程步骤 & Agent 卡片 -->
+            <div class="w-2/3 p-6 flex flex-col gap-6 overflow-y-auto border-r border-gray-200">
+                
+                <!-- 流程步骤条 -->
+                <div class="flex justify-between relative bg-white p-6 rounded-xl shadow-sm">
+                    <div class="absolute top-[35px] left-8 right-8 h-1 bg-gray-200 -z-10">
+                        <div class="h-full bg-indigo-500 transition-all duration-700 ease-in-out" :style="{ width: progressPercentage + '%' }"></div>
+                    </div>
+                    <div v-for="(stage, index) in stages" :key="index" class="flex flex-col items-center gap-2 z-10 w-20">
+                        <div :class="[
+                            'w-8 h-8 rounded-full flex items-center justify-center text-sm font-bold transition-colors duration-500',
+                            currentStage > index + 1 ? 'bg-indigo-500 text-white' : 
+                            currentStage === index + 1 ? (hasBlock ? 'bg-red-500 text-white ring-4 ring-red-200' : 'bg-blue-500 text-white ring-4 ring-blue-100') : 
+                            'bg-gray-200 text-gray-500'
+                        ]">
+                            <span v-if="currentStage === index + 1 && hasBlock">!</span>
+                            <span v-else-if="currentStage > index + 1">✓</span>
+                            <span v-else>{{ index + 1 }}</span>
+                        </div>
+                        <span class="text-xs text-center font-medium" :class="{ 'text-indigo-600 font-bold': currentStage === index + 1, 'text-red-500': currentStage === index + 1 && hasBlock }">
+                            {{ stage }}
+                        </span>
+                    </div>
+                </div>
+
+                <!-- 需求输入面板 -->
+                <transition name="fade-shrink">
+                    <div v-if="isInputVisible" class="bg-white p-6 rounded-xl shadow border-l-4 border-indigo-500 relative overflow-hidden">
+                        <div class="absolute -right-10 -top-10 text-9xl text-indigo-50 opacity-50">📝</div>
+                        <h2 class="text-lg font-bold mb-4 relative z-10 flex items-center gap-2">
+                            <span>✍️</span> 请输入您的新需求
+                        </h2>
+                        <textarea v-model="requirementText" rows="3" class="w-full border rounded-lg p-3 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 bg-gray-50 relative z-10 resize-none" placeholder="描述你希望开发的新功能..."></textarea>
+                        <div class="mt-4 flex justify-end relative z-10">
+                            <button @click="submitRequirement" class="bg-indigo-600 hover:bg-indigo-700 text-white font-medium px-5 py-2 rounded-lg transition-colors shadow-md flex items-center gap-2">
+                                <span>🚀</span> 启动工作流
+                            </button>
+                        </div>
+                    </div>
+                </transition>
+
+                <!-- Agent 卡片网格 -->
+                <div class="grid grid-cols-2 lg:grid-cols-3 gap-5">
+                    <div v-for="agent in agents" :key="agent.role" 
+                         @click="selectedAgent = selectedAgent === agent.role ? null : agent.role"
+                         :class="[
+                             'bg-white p-5 rounded-xl shadow-sm cursor-pointer transition-all duration-300 border-2',
+                             selectedAgent === agent.role ? 'border-indigo-400 shadow-md ring-2 ring-indigo-50' : 'border-transparent hover:border-gray-200',
+                             agent.status === 'blocked' ? 'pulse-red border-red-400' : ''
+                         ]">
+                        <div class="flex justify-between items-start mb-3">
+                            <div class="font-bold text-gray-800 flex items-center gap-2">
+                                <span class="text-3xl bg-gray-50 p-2 rounded-lg">{{ agent.icon }}</span>
+                                <span class="text-base">{{ agent.name }}</span>
+                            </div>
+                            <span :class="statusBadge(agent.status)" class="text-[10px] px-2.5 py-1 rounded-full text-white font-semibold uppercase tracking-wider">
+                                {{ statusText(agent.status) }}
+                            </span>
+                        </div>
+                        
+                        <div class="text-sm text-gray-600 mt-3 min-h-[48px] bg-slate-50 p-2 rounded-lg border border-slate-100 line-clamp-2" :title="agent.task || '当前处于待命状态'">
+                            {{ agent.task || '当前处于待命状态' }}
+                        </div>
+                        
+                        <!-- 产出物展现 -->
+                        <div v-if="agent.output" class="mt-3 flex items-center gap-1.5 text-xs bg-indigo-50 p-2 rounded-lg text-indigo-700 font-medium border border-indigo-100 truncate">
+                            <span>📄</span>
+                            <span class="truncate" :title="agent.output">{{ agent.output }}</span>
+                        </div>
+                        
+                        <!-- 阻塞处理控制 -->
+                        <div v-if="agent.status === 'blocked'" class="mt-4 text-center">
+                            <button v-if="agent.role === 'admin'" class="bg-red-500 text-white text-sm font-bold px-4 py-2 rounded-lg hover:bg-red-600 w-full transition shadow-md flex items-center justify-center gap-2" @click.stop="resolveBlock">
+                                <span>🛠️</span> 一键解除阻塞
+                            </button>
+                            <span class="text-xs text-red-500 font-medium bg-red-50 px-3 py-1.5 rounded-lg flex items-center justify-center gap-1" v-else>
+                                ⏳ 等待管理员协助...
+                            </span>
+                        </div>
+                    </div>
+                </div>
+
+            </div>
+
+            <!-- 右侧区域：事件时间轴 -->
+            <div class="w-1/3 bg-white border-l border-gray-200 flex flex-col">
+                <div class="p-4 border-b border-gray-100 flex justify-between items-center bg-gray-50 flex-shrink-0">
+                    <h2 class="text-sm font-bold text-gray-700 flex items-center gap-2">
+                        <span>📜</span> 进度日志 
+                        <span v-if="selectedAgent" class="text-xs font-normal text-indigo-600 bg-indigo-100 px-2 py-0.5 rounded-full">已筛选: {{ getAgent(selectedAgent).name }}</span>
+                    </h2>
+                    <button v-if="selectedAgent" @click="selectedAgent = null" class="text-xs text-blue-500 hover:text-blue-700 hover:underline">清除筛选</button>
+                </div>
+                
+                <div class="flex-1 overflow-y-auto p-6">
+                    <div class="relative border-l-2 border-slate-200 ml-4 pb-4">
+                        <transition-group name="list" appear>
+                            <div v-for="event in filteredEvents" :key="event.id" class="mb-8 ml-8 relative">
+                                <!-- 时间轴节点图标 -->
+                                <span class="absolute flex items-center justify-center w-8 h-8 bg-white rounded-full -left-[49px] top-0 ring-4 ring-slate-50 border border-slate-200 text-sm shadow-sm">
+                                    {{ getAgentIcon(event.agent) }}
+                                </span>
+                                <!-- 事件卡片 -->
+                                <div class="text-xs text-slate-500 mb-1.5 flex items-center gap-2">
+                                    <span class="font-bold text-slate-700">{{ event.agentName }}</span>
+                                    <span>·</span>
+                                    <span>{{ event.time }}</span>
+                                </div>
+                                <div class="bg-slate-50 border border-slate-100 p-3.5 rounded-xl text-sm text-slate-700 shadow-sm whitespace-pre-line" v-html="event.content"></div>
+                            </div>
+                        </transition-group>
+                        
+                        <div v-if="filteredEvents.length === 0" class="text-gray-400 text-sm ml-8 italic">
+                            {{ selectedAgent ? '该角色暂无事件。' : '流程暂未启动...' }}
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        const { createApp, ref, computed, onMounted } = Vue;
+
+        createApp({
+            setup() {
+                const currentScenario = ref('simple');
+                const currentStage = ref(1);
+                const isInputVisible = ref(true);
+                const requirementText = ref('');
+                const events = ref([]);
+                const selectedAgent = ref(null);
+                const hasBlock = ref(false);
+
+                const stages = [
+                    '需求输入', '需求澄清', '开发构建', '代码审查', '部署上线', '总结交付', '用户验证'
+                ];
+
+                const progressPercentage = computed(() => {
+                    return Math.max(0, ((currentStage.value - 1) / (stages.length - 1)) * 100);
+                });
+
+                const agentDefs = [
+                    { role: 'user', name: '用户', icon: '👤', status: 'idle', task: '', output: '' },
+                    { role: 'pm', name: '项目经理', icon: '👔', status: 'idle', task: '', output: '' },
+                    { role: 'dev', name: '开发', icon: '💻', status: 'idle', task: '', output: '' },
+                    { role: 'test', name: '测试', icon: '🧪', status: 'idle', task: '', output: '' },
+                    { role: 'ops', name: '运维', icon: '🔧', status: 'idle', task: '', output: '' },
+                    { role: 'admin', name: '管理员', icon: '🛡️', status: 'idle', task: '', output: '' }
+                ];
+
+                const agents = ref(JSON.parse(JSON.stringify(agentDefs)));
+
+                const getAgent = (role) => agents.value.find(a => a.role === role);
+                const getAgentIcon = (role) => agentDefs.find(a => a.role === role)?.icon || '⚪';
+
+                const addEvent = (agentRole, content) => {
+                    const agent = getAgent(agentRole);
+                    events.value.unshift({
+                        id: Date.now() + Math.random(),
+                        time: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
+                        agent: agentRole,
+                        agentName: agent.name,
+                        content
+                    });
+                };
+
+                const statusBadge = (status) => {
+                    const map = { 
+                        idle: 'bg-gray-400', 
+                        working: 'bg-indigo-500', 
+                        done: 'bg-emerald-500', 
+                        blocked: 'bg-red-500' 
+                    };
+                    return map[status] || map.idle;
+                };
+                
+                const statusText = (status) => {
+                    const map = { idle: '待命', working: '进行中', done: '已完成', blocked: '已阻塞' };
+                    return map[status] || '待命';
+                };
+
+                const filteredEvents = computed(() => {
+                    if (!selectedAgent.value) return events.value;
+                    return events.value.filter(e => e.agent === selectedAgent.value);
+                });
+
+                const resetProcess = () => {
+                    currentStage.value = 1;
+                    isInputVisible.value = true;
+                    requirementText.value = '';
+                    events.value = [];
+                    hasBlock.value = false;
+                    agents.value = JSON.parse(JSON.stringify(agentDefs));
+                    addEvent('pm', '系统已重置，请在左侧输入需求启动工作流。');
+                };
+
+                const startTimer = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
+                // 核心控制流变量
+                let resolveBlockCallback = null;
+
+                const submitRequirement = async () => {
+                    if (!requirementText.value.trim()) return;
+                    isInputVisible.value = false; // 触发动画
+                    const uAgent = getAgent('user');
+                    uAgent.status = 'done';
+                    uAgent.output = '需求草案文本';
+                    addEvent('user', `提交了初始需求：\n<strong class="text-indigo-600">"${requirementText.value}"</strong>`);
+                    
+                    await startTimer(1200);
+                    currentStage.value = 2; // 进入澄清阶段
+                    await runClarification();
+                };
+
+                const runClarification = async () => {
+                    const pm = getAgent('pm');
+                    const user = getAgent('user');
+                    pm.status = 'working';
+                    user.status = 'working';
+                    
+                    let rounds = currentScenario.value === 'simple' ? 1 : (currentScenario.value === 'normal' ? 2 : 3);
+                    pm.task = `正与用户进行需求对齐 (${rounds}轮对话)...`;
+
+                    for(let i=1; i<=rounds; i++) {
+                        await startTimer(1500);
+                        addEvent('pm', `第 ${i} 轮确认：请问需求是否考虑了移动端适配和边界错误提示？`);
+                        await startTimer(1500);
+                        addEvent('user', `第 ${i} 轮回复：需要适配移动端，错误提示遵循现有UI规范即可。`);
+                    }
+
+                    pm.status = 'done';
+                    user.status = 'idle';
+                    pm.task = '澄清完成';
+                    pm.output = '《需求设计文档 v1.0》';
+                    addEvent('pm', '🎯 需求澄清闭环，已输出最终版需求文档并同步给开发。');
+                    
+                    await startTimer(1500);
+                    currentStage.value = 3; // 进入开发阶段
+                    await runDevelopment();
+                };
+
+                const triggerBlock = (agentRole, reason) => {
+                    hasBlock.value = true;
+                    const agent = getAgent(agentRole);
+                    agent.status = 'blocked';
+                    agent.task = `🛑 阻塞异常: ${reason}`;
+                    addEvent(agentRole, `<span class="text-red-500 font-bold">遇到严重阻塞问题：</span><br/>${reason}`);
+                    
+                    const admin = getAgent('admin');
+                    admin.status = 'blocked'; // 卡片变红，激活按钮
+                    admin.task = `需协助 ${getAgent(agentRole).name} 解决问题`;
+                    addEvent('admin', '收到协助报警，等待管理员干预...');
+
+                    return new Promise(resolve => {
+                        resolveBlockCallback = resolve;
+                    });
+                };
+
+                const resolveBlock = () => {
+                    if (!hasBlock.value) return;
+                    hasBlock.value = false;
+                    
+                    const blockedAgent = agents.value.find(a => a.status === 'blocked' && a.role !== 'admin');
+                    if (blockedAgent) {
+                        blockedAgent.status = 'working';
+                        blockedAgent.task = '问题已解除，继续作业';
+                        addEvent('admin', `✅ 成功解除阻塞：协助 ${blockedAgent.name} 恢复了环境配置。`);
+                    }
+                    getAgent('admin').status = 'idle';
+                    getAgent('admin').task = '';
+                    
+                    if (resolveBlockCallback) {
+                        resolveBlockCallback();
+                        resolveBlockCallback = null;
+                    }
+                };
+
+                const runDevelopment = async () => {
+                    const dev = getAgent('dev');
+                    dev.status = 'working';
+                    dev.task = '拉取代码框架，编写业务逻辑中...';
+                    addEvent('dev', '开始搭建脚手架并根据文档编写代码...');
+                    await startTimer(2000);
+
+                    // 在一般和复杂场景模拟开发阻塞
+                    if (currentScenario.value !== 'simple') {
+                        await triggerBlock('dev', 'Docker容器启动失败，缺少网络权限。');
+                        addEvent('dev', '问题已解决，继续完成剩余功能开发...');
+                        await startTimer(1500);
+                    }
+
+                    dev.status = 'done';
+                    dev.task = '开发完成';
+                    dev.output = 'feature/dev 分支代码、使用手册';
+                    addEvent('dev', '✅ 完成代码编写，已提交至远程分支，生成使用手册。');
+                    
+                    await startTimer(1500);
+                    currentStage.value = 4; // 代码审查
+                    await runCodeReview();
+                };
+
+                const runCodeReview = async () => {
+                    const test = getAgent('test');
+                    const dev = getAgent('dev');
+                    test.status = 'working';
+                    dev.status = 'idle';
+                    
+                    let rounds = currentScenario.value === 'complex' ? 2 : 1;
+                    for(let i=1; i<=rounds; i++) {
+                        test.task = `正在打回测策略，执行 Code Review (第 ${i} 轮)`;
+                        await startTimer(1800);
+                        
+                        if (i < rounds) {
+                            addEvent('test', `第 ${i} 轮审查：发现部分异步处理未加异常捕获，退回修改。`);
+                            dev.status = 'working';
+                            dev.task = '修复 Review 意见...';
+                            await startTimer(1500);
+                            addEvent('dev', '已修复提出的代码规范及异常问题，重新提交。');
+                            dev.status = 'idle';
+                        } else {
+                            addEvent('test', `第 ${i} 轮审查：代码规范合格，无明显缺陷。`);
+                        }
+                    }
+
+                    test.status = 'done';
+                    test.task = '审查通过';
+                    test.output = '合并许可 (Approved)';
+                    addEvent('test', '✅ 代码审查通过，打上 Approve 标记并合并至主分支。');
+                    
+                    await startTimer(1500);
+                    currentStage.value = 5; // 部署上线
+                    await runDeployment();
+                };
+
+                const runDeployment = async () => {
+                    const ops = getAgent('ops');
+                    ops.status = 'working';
+                    ops.task = '执行流水线，构建部署中...';
+                    addEvent('ops', '拉取主线代码，启动 CI/CD 自动化构建与部署作业...');
+                    await startTimer(2000);
+
+                    // 在一般和复杂场景模拟部署阻塞
+                    if (currentScenario.value === 'normal' || currentScenario.value === 'complex') {
+                        await triggerBlock('ops', 'K8s集群资源不足，无法调度新pod。');
+                        addEvent('ops', '资源扩容完成，继续发布流程...');
+                        await startTimer(1500);
+                    }
+
+                    ops.status = 'done';
+                    ops.task = '部署完成';
+                    ops.output = '在线测试环境访问链接';
+                    addEvent('ops', '🚀 部署成功！访问地址：<a href="#" class="text-indigo-500 hover:underline">https://demo.env.url</a>');
+                    
+                    await startTimer(1500);
+                    currentStage.value = 6; // 总结交付
+                    await runSummary();
+                };
+
+                const runSummary = async () => {
+                    const pm = getAgent('pm');
+                    pm.status = 'working';
+                    pm.task = '总结流程数据...';
+                    await startTimer(1500);
+                    
+                    pm.status = 'done';
+                    pm.task = '报告已同步';
+                    pm.output = '《迭代经验总结报告.pdf》';
+                    addEvent('pm', '📝 完成本次需求迭代的周期整理和效率分析，输出经验总结报告。');
+                    
+                    await startTimer(1500);
+                    currentStage.value = 7; // 用户验证
+                    await runVerification();
+                };
+
+                const runVerification = async () => {
+                    const user = getAgent('user');
+                    user.status = 'working';
+                    user.task = '功能验收中...';
+                    await startTimer(1800);
+                    
+                    user.status = 'done';
+                    user.task = '验收集成完毕';
+                    user.output = '验收单签收';
+                    addEvent('user', '🎉 验收测试通过！流程圆满结束。（如果需要提出新功能迭代，重新输入需求即可开始新征程）');
+                    
+                    // 重置输入框使其可以再次触发新的流程
+                    setTimeout(() => {
+                        isInputVisible.value = true;
+                        requirementText.value = '';
+                    }, 3000);
+                };
+
+                onMounted(() => {
+                    addEvent('pm', '系统初始化完成，请在左侧面板输入您的需求，点击启动即可触发协作流。');
+                });
+
+                return {
+                    currentScenario, currentStage, isInputVisible, requirementText, 
+                    events, agents, selectedAgent, hasBlock, stages, progressPercentage,
+                    filteredEvents, resetProcess, submitRequirement, getAgentIcon,
+                    statusBadge, statusText, resolveBlock, getAgent
+                };
+            }
+        }).mount('#app');
+    </script>
+</body>
+</html>
